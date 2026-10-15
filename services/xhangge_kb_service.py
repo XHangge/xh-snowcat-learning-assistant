@@ -614,6 +614,85 @@ def _xhangge_cross_rerank(query, candidates):
         return None
 
 
+def _xhangge_tokenize(text):
+    """中文分词（jieba 搜索模式）+ 英文小写单词。jieba 不可用时回退到字/双字切分。"""
+    text = text or ""
+    try:
+        import jieba
+
+        toks = [t.strip().lower() for t in jieba.cut_for_search(text) if t.strip()]
+        if toks:
+            return toks
+    except Exception:
+        pass
+    toks = re.findall(r"[a-z0-9]+", text.lower())
+    cjk = re.findall(r"[一-鿿]", text)
+    toks.extend(cjk)
+    toks.extend(cjk[i] + cjk[i + 1] for i in range(len(cjk) - 1))
+    return toks
+
+
+def _xhangge_bm25_rank(docs, query, top_k):
+    """用工业界常用的 rank_bm25 做稀疏召回，返回命中文档文本列表（按分降序）。
+
+    rank_bm25 不可用时回退到内置 _XhanggeBM25（真实 BM25 公式）。
+    """
+    try:
+        from rank_bm25 import BM25Okapi
+
+        tokenized = [_xhangge_tokenize(d) for d in docs]
+        bm25 = BM25Okapi(tokenized)
+        scores = bm25.get_scores(_xhangge_tokenize(query))
+    except Exception:
+        bm = _XhanggeBM25()
+        bm.fit(docs)
+        scores = bm.scores(query)
+    order = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
+    return [docs[i] for i in order[:top_k] if scores[i] > 0]
+
+
+def _xhangge_online_rerank(query, candidates, top_k):
+    """调用在线 rerank API（bge-reranker 类，Jina/硅基流动/Cohere 风格 /rerank 接口）。
+
+    成功返回重排后的候选（最多 top_k）；未配置或失败返回 None（调用方自行回退）。
+    """
+    cfg = xhangge_config.load_xhangge_settings()
+    if not cfg.get("rerank_enabled", True):
+        return None
+    base_url = (cfg.get("rerank_base_url", "") or "").strip().rstrip("/")
+    api_key = (cfg.get("rerank_api_key", "") or "").strip()
+    model = (cfg.get("rerank_model", "") or "").strip()
+    if not base_url or not api_key or not model:
+        return None
+    try:
+        resp = requests.post(
+            base_url + "/rerank",
+            headers={"Authorization": f"Bearer {api_key}",
+                     "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "query": query,
+                "documents": [c.text for c in candidates],
+                "top_n": min(top_k, len(candidates)),
+            },
+            timeout=(5, 30),
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        reranked = []
+        for item in results:
+            idx = item.get("index")
+            if isinstance(idx, int) and 0 <= idx < len(candidates):
+                chunk = candidates[idx]
+                score = item.get("relevance_score")
+                if isinstance(score, (int, float)):
+                    chunk.score = float(score)
+                reranked.append(chunk)
+        return reranked or None
+    except Exception:
+        return None
+
+
 def xhangge_retrieve(db, query, kb_ids):
     """拿着用户的问题去绑定的知识库里找最相关的几段（混合检索 + 重排）。
 
@@ -661,7 +740,7 @@ def xhangge_retrieve(db, query, kb_ids):
             if doc not in text_meta:
                 text_meta[doc] = (meta or {}).get("xhangge_source", "未知文件")
 
-        # ---- 路一：向量召回（dense）----
+        # ---- 路一：向量召回（dense，真实向量匹配：bge-m3 + Chroma）----
         dense_texts = []
         try:
             res = coll.query(
@@ -673,14 +752,11 @@ def xhangge_retrieve(db, query, kb_ids):
         except Exception:
             dense_texts = []
 
-        # ---- 路二：关键词召回（sparse / BM25）----
-        sparse_texts = []
+        # ---- 路二：关键词召回（sparse，真实 BM25：jieba 分词 + rank_bm25）----
         try:
-            bm25 = _XhanggeBM25()
-            bm25.fit(docs)
-            bm_scores = bm25.scores(query)
-            order = sorted(range(len(docs)), key=lambda i: bm_scores[i], reverse=True)
-            sparse_texts = [docs[i] for i in order[: xhangge_config.XHANGGE_SPARSE_TOP_K]]
+            sparse_texts = _xhangge_bm25_rank(
+                docs, query, xhangge_config.XHANGGE_SPARSE_TOP_K
+            )
         except Exception:
             sparse_texts = []
 
@@ -706,20 +782,24 @@ def xhangge_retrieve(db, query, kb_ids):
         for text, val in fused.items()
     ]
     candidates.sort(key=lambda c: c.score, reverse=True)
+    # 混合召回：先取 top-RECALL_TOP_K（默认 30）候选进入重排
+    candidates = candidates[: xhangge_config.XHANGGE_RECALL_TOP_K]
 
-    # ---- 重排：融合后的前几名精排，池外的按融合分数跟在后面 ----
-    # 按配置选重排方式：cross_encoder（更准）或 LLM（开箱即用），失败自动回退 LLM。
-    if xhangge_config.XHANGGE_RERANK_ENABLED:
+    final_k = xhangge_config.XHANGGE_RERANK_FINAL_K
+
+    # ---- 重排：优先用真实在线 rerank 模型（bge-reranker），精排出 top-final_k ----
+    online = _xhangge_online_rerank(query, candidates, final_k)
+    if online is not None:
+        return online[:final_k]
+
+    # 在线 rerank 未配置/失败 → 回退：本地 cross-encoder 或 LLM 打分重排（可在设置里关）
+    if xhangge_config.XHANGGE_RERANK_ENABLED and len(candidates) > 1:
         pool = candidates[: xhangge_config.XHANGGE_RERANK_POOL]
         if xhangge_config.XHANGGE_RERANK_MODE == "cross_encoder":
             reranked = _xhangge_cross_rerank(query, pool)
-            pool = (
-                reranked
-                if reranked is not None
-                else _xhangge_rerank_by_llm(db, query, pool)
-            )
+            pool = reranked if reranked is not None else _xhangge_rerank_by_llm(db, query, pool)
         else:
             pool = _xhangge_rerank_by_llm(db, query, pool)
         candidates = pool + candidates[xhangge_config.XHANGGE_RERANK_POOL:]
 
-    return candidates[: xhangge_config.XHANGGE_TOP_K_FINAL]
+    return candidates[:final_k]

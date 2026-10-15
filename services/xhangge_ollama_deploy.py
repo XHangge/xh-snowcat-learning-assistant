@@ -22,9 +22,14 @@ xhangge_ollama_deploy —— 一键部署本地模型
 这样即使模型名里包含特殊字符，也不会被当成命令执行（防命令注入）。
 """
 
+import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 
 import requests
 from PySide6.QtCore import QThread, Signal
@@ -32,46 +37,39 @@ from PySide6.QtCore import QThread, Signal
 from config import xhangge_settings as xhangge_config
 
 
+def _xhangge_is_executable(path):
+    """判断路径是否为可执行文件（允许指向它的符号链接）。"""
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def xhangge_find_ollama():
-    """找到 ollama 命令在哪儿。
-
-    为什么要找：从 .app / 快捷方式双击启动时，程序拿到的 PATH 环境变量
-    和你在终端里的不一样，直接调 "ollama" 会报 FileNotFoundError。
-    所以先用 shutil.which 找，找不到就去几个常见安装位置碰运气。
-
-    返回 ollama 可执行文件的完整路径，实在找不到返回 None。
-    """
-    import os
-    import sys
-
+    """找到 ollama 命令在哪儿，兼容 Finder 启动时的精简 PATH。"""
     found = shutil.which("ollama")
-    if found:
+    if _xhangge_is_executable(found):
         return found
 
-    # Windows 上还要试一下带扩展名的命令名（有些安装不会往 PATH 注册裸 `ollama`）
     if sys.platform == "win32":
         for name in ("ollama.exe", "ollama.bat", "ollama.cmd"):
             found = shutil.which(name)
-            if found:
+            if _xhangge_is_executable(found):
                 return found
 
-    # 常见安装位置（macOS / Linux / Windows 各来一份）
-    home = os.path.expanduser("~")
+    home = str(Path.home())
     candidates = (
-        # macOS / Linux
         "/usr/local/bin/ollama",
         "/opt/homebrew/bin/ollama",
         "/usr/bin/ollama",
         "/Applications/Ollama.app/Contents/Resources/ollama",
-        # Windows（Ollama 默认装进用户目录的 Programs 下）
+        os.path.join(home, "Applications", "Ollama.app", "Contents", "Resources", "ollama"),
         os.path.join(home, "AppData", "Local", "Programs", "Ollama", "ollama.exe"),
         os.path.join(home, "AppData", "Local", "Programs", "Ollama", "ollama app.exe"),
         "C:/Program Files/Ollama/ollama.exe",
     )
     for candidate in candidates:
-        if os.path.exists(candidate):
+        if _xhangge_is_executable(candidate):
             return candidate
     return None
+
 
 
 def xhangge_list_installed_models():
@@ -93,27 +91,25 @@ def xhangge_list_installed_models():
 
 
 def xhangge_is_model_installed(model_name):
-    """某个模型装了没有（三路探测：Ollama 已装 + 本地脚本 + local_model 文件夹）。
+    """兼容旧调用入口：独立 GGUF 不代表已经导入 Ollama。"""
+    return xhangge_is_ollama_model_installed(model_name)
 
-    要做前缀匹配，因为 Ollama 返回的名字可能带 :latest 后缀——
-    用户选的是 "bge-m3"，而接口返回的是 "bge-m3:latest"，
-    直接用等号比会误判成"没装"。
-    """
-    installed = xhangge_list_installed_models()
-    for name in installed:
-        if name == model_name:
-            return True
-        # "bge-m3:latest" 应该能匹配上用户输入的 "bge-m3"
-        if name.split(":")[0] == model_name.split(":")[0]:
-            if ":" not in model_name or name == model_name:
-                return True
-    # local_model 文件夹里的 gguf 也算"装了"：按模型基名模糊匹配文件名
-    base = model_name.split(":")[0].lower()
-    for gguf in xhangge_scan_local_models():
-        stem = gguf[:-5].lower().replace("_", "").replace("-", "").replace(".", "")
-        if base.replace(".", "") in stem:
-            return True
-    return False
+
+def xhangge_model_name_matches(installed_name, requested_name):
+    """匹配 Ollama 模型名；请求带 tag 时必须精确匹配。"""
+    if installed_name == requested_name:
+        return True
+    if ":" in requested_name:
+        return False
+    return installed_name.split(":")[0] == requested_name.split(":")[0]
+
+
+def xhangge_is_ollama_model_installed(model_name):
+    """只根据 Ollama 的模型列表判断，避免误把 GGUF 文件当成可聊天模型。"""
+    return any(
+        xhangge_model_name_matches(name, model_name)
+        for name in xhangge_list_installed_models()
+    )
 
 
 # 状态缓存：启动时探测一次，设置窗直接读，别每次打开都跑 ollama -v + /api/tags
@@ -366,7 +362,7 @@ class XhanggeOllamaPullWorker(QThread):
 
 
 class XhanggeOllamaInstallWorker(QThread):
-    """后台安装 Ollama：下载安装程序并启动（安装过程需要用户跟着点）。"""
+    """后台安装 Ollama；macOS 保留 bundle 权限并安装到用户 Applications。"""
 
     install_progress = Signal(int, str)
     install_finished = Signal(bool, str)
@@ -378,56 +374,111 @@ class XhanggeOllamaInstallWorker(QThread):
     def request_stop(self):
         self._stop_requested = True
 
-    def run(self):
-        import os
-        import sys
-        import tempfile
+    def _check_stop(self):
+        if self._stop_requested:
+            raise InterruptedError("安装已取消")
 
-        key = "win32" if sys.platform == "win32" else "darwin"
-        url = xhangge_config.XHANGGE_OLLAMA_INSTALL_URLS.get(key)
-        if url is None:
-            self.install_finished.emit(False, f"当前系统（{sys.platform}）还没有 Ollama 安装脚本喵")
-            return
-
-        tmp = tempfile.mkdtemp()
-        ext = ".exe" if key == "win32" else ".zip"
-        dest = os.path.join(tmp, "ollama_installer" + ext)
+    def _run_cancellable(self, args, timeout):
+        """运行子进程并每 0.2 秒检查取消；取消或超时时终止子进程。"""
+        self._check_stop()
+        process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + timeout
         try:
-            self.install_progress.emit(-1, "正在下载 Ollama 安装程序喵…")
-            with requests.get(url, stream=True, timeout=(10, 600)) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("content-length", 0))
-                done = 0
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(1024 * 1024):
-                        if self._stop_requested:
-                            return
-                        f.write(chunk)
-                        done += len(chunk)
-                        if total:
-                            self.install_progress.emit(
-                                int(done / total * 100),
-                                f"正在下载安装程序喵 {done // 1024 // 1024}/{total // 1024 // 1024}MB",
-                            )
-            self.install_progress.emit(-1, "正在启动安装程序喵，请在弹出来的窗口里完成安装…")
-            if key == "win32":
-                # 阻塞等安装程序跑完（用户跟着向导点完）
-                subprocess.run([dest], timeout=600)
-            else:
-                import zipfile
-                with zipfile.ZipFile(dest) as z:
-                    z.extractall(tmp)
-                subprocess.Popen(["open", os.path.join(tmp, "Ollama.app")])
-            # 装完再探测一次，确认真装好了
-            ok, version = xhangge_detect_ollama()
-            if ok:
-                self.install_finished.emit(True, f"Ollama 装好啦喵 🎉（{version}）")
-            else:
-                self.install_finished.emit(
-                    True, "安装程序已经跑完喵，如果刚才没装成功，去 https://ollama.com 手动装一下再回来～"
-                )
+            while True:
+                try:
+                    _, stderr = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    self._check_stop()
+                    if time.monotonic() > deadline:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, args, stderr=stderr)
+
+    def _install_macos(self, archive, staging, target):
+        self._run_cancellable(
+            ["/usr/bin/ditto", "-x", "-k", str(archive), str(staging)], timeout=120,
+        )
+        source = staging / "Ollama.app"
+        relative_cli = Path("Contents/Resources/ollama")
+        cli = source / relative_cli
+        if (source.is_symlink() or not (source / "Contents/Info.plist").is_file()
+                or not _xhangge_is_executable(cli)
+                or not cli.resolve().is_relative_to(source.resolve())):
+            raise RuntimeError("安装包中未找到有效的 Ollama.app")
+        self._check_stop()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 排他创建，既有 app、文件或链接一律不覆盖。
+        target.mkdir()
+        try:
+            self._run_cancellable(["/usr/bin/ditto", str(source), str(target)], timeout=120)
+            self._check_stop()
+            if not _xhangge_is_executable(target / relative_cli):
+                raise RuntimeError("Ollama 可执行文件缺失")
+        except Exception:
+            # 仅清理本次创建的未完成安装。
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        subprocess.run(["/usr/bin/open", str(target)], check=True, timeout=30)
+        probe = subprocess.run(
+            [str(target / relative_cli), "-v"], check=True,
+            capture_output=True, text=True, timeout=10,
+        )
+        version = (probe.stdout or probe.stderr).strip()
+        return (
+            f"已安装到 {target}\n{version}\n"
+            "首次启动请完成系统授权，模型需另行下载。"
+        )
+
+    def run(self):
+        try:
+            self._check_stop()
+            key = sys.platform
+            url = xhangge_config.XHANGGE_OLLAMA_INSTALL_URLS.get(key)
+            if url is None:
+                raise RuntimeError(f"当前系统（{key}）还没有安装脚本")
+            target = Path.home() / "Applications" / "Ollama.app"
+            if key == "darwin" and os.path.lexists(target):
+                raise FileExistsError(f"{target} 已存在，未覆盖，请检查既有安装")
+            with tempfile.TemporaryDirectory(prefix="xh-ollama-") as tmp:
+                archive = Path(tmp) / ("installer.exe" if key == "win32" else "installer.zip")
+                self.install_progress.emit(-1, "正在下载 Ollama 安装程序喵…")
+                with requests.get(url, stream=True, timeout=(10, 15)) as response:
+                    response.raise_for_status()
+                    total = int(response.headers.get("content-length", 0))
+                    done = 0
+                    with archive.open("wb") as output:
+                        for chunk in response.iter_content(64 * 1024):
+                            self._check_stop()
+                            output.write(chunk)
+                            done += len(chunk)
+                            if total:
+                                percent = min(100, int(done / total * 100))
+                                self.install_progress.emit(percent, "正在下载安装程序喵")
+                self._check_stop()
+                self.install_progress.emit(-1, "正在安装并启动 Ollama 喵…")
+                if key == "darwin":
+                    message = self._install_macos(archive, Path(tmp) / "unpacked", target)
+                else:
+                    subprocess.run([str(archive)], check=True, timeout=600)
+                    ok, version = xhangge_detect_ollama()
+                    if not ok:
+                        raise RuntimeError("安装结束但未检测到 Ollama，请检查安装结果")
+                    message = f"Ollama 安装完成（{version}）"
+                self._check_stop()
+            self.install_finished.emit(True, message)
+        except InterruptedError:
+            self.install_finished.emit(False, "安装已取消；若应用已复制完成，将保留已安装的应用。")
         except Exception as e:
-            self.install_finished.emit(False, f"安装 Ollama 没成功喵 😿（{type(e).__name__}）{str(e)[:120]}")
+            self.install_finished.emit(False, f"安装 Ollama 未完成（{type(e).__name__}）{str(e)[:180]}")
 
 
 class XhanggeModelDownloadWorker(QThread):
@@ -453,7 +504,11 @@ class XhanggeModelDownloadWorker(QThread):
             return
 
         local_dir = xhangge_config.XHANGGE_LOCAL_MODEL_DIR
-        local_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            local_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.download_finished.emit(False, f"无法创建模型目录：{error}")
+            return
         file_name = url.rstrip("/").split("/")[-1]
         dest = local_dir / file_name
         if dest.exists():

@@ -24,7 +24,9 @@ Agent 像"雇了个跑腿的"——它能自己上网查、翻知识库、读写
 """
 
 import asyncio
+import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -64,6 +66,18 @@ _XHANGGE_BANNED_COMMANDS = (
 # ============================================================
 # 自进化笔记（读写）
 # ============================================================
+def _xhangge_command_env():
+    """Finder 不读取 shell 配置；补充标准工具目录而不改变已有 PATH 优先级。"""
+    env = os.environ.copy()
+    if sys.platform == "darwin":
+        paths = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep)
+        for folder in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if folder not in paths:
+                paths.append(folder)
+        env["PATH"] = os.pathsep.join(paths)
+    return env
+
+
 def xhangge_load_agent_notes(max_chars=2000):
     """读出 Agent 攒下的经验笔记（最多带最近 max_chars 个字）。
 
@@ -286,6 +300,7 @@ def xhangge_build_tools(db, session_id, settings, report_step):
                 command,
                 shell=True,              # 要支持 python x.py / pip install 这种组合命令
                 cwd=str(work_dir),       # 关进工作目录里跑
+                env=_xhangge_command_env(),
                 capture_output=True,
                 text=True,
                 timeout=int(settings.get(
@@ -415,6 +430,8 @@ class XhanggeAgentWorker(QThread):
         self.api_messages = api_messages    # [{"role": ..., "content": ...}]
         self.settings = settings
         self._stop_requested = False
+        self._agent_loop = None
+        self._agent_task = None
         # 人工确认的等待装置：线程停下来等，界面点完按钮唤醒它
         self._hitl_event = threading.Event()
         self._hitl_answer = None            # (同意吗, 理由)
@@ -423,6 +440,8 @@ class XhanggeAgentWorker(QThread):
     def request_stop(self):
         """用户点了停止喵。"""
         self._stop_requested = True
+        if self._agent_loop is not None and self._agent_task is not None:
+            self._agent_loop.call_soon_threadsafe(self._agent_task.cancel)
         # 如果正卡在等人工确认，把等待也唤醒（视为拒绝），
         # 不然线程会永远停在 wait() 上退不出来。
         # ask_human 每次都会先清空再等，所以这里多设一次也不会误伤下一次。
@@ -437,14 +456,24 @@ class XhanggeAgentWorker(QThread):
 
     # ---------------- 线程主体 ----------------
     def run(self):
+        """在独立事件循环中运行 Agent，并允许关闭时取消任务。"""
+        self._agent_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._agent_loop)
+        self._agent_task = self._agent_loop.create_task(self._xhangge_run_agent())
         try:
-            asyncio.run(self._xhangge_run_agent())
-        except Exception as e:
+            self._agent_loop.run_until_complete(self._agent_task)
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
             # 兜底：Agent 框架抛出的任何异常都翻译成友好提示，不让界面崩
             self.stream_error.emit(
-                "Agent 出了点状况喵 😿\n（" + type(e).__name__ + "）"
-                + str(e)[:200]
+                "Agent 出了点状况喵 😿\n（" + type(error).__name__ + "）"
+                + str(error)[:200]
             )
+        finally:
+            self._agent_task = None
+            self._agent_loop.close()
+            self._agent_loop = None
 
     async def _xhangge_run_agent(self):
         """一次完整的 Agent 运行（含"中断→弹窗→恢复"的循环）。"""
@@ -460,6 +489,14 @@ class XhanggeAgentWorker(QThread):
         system_prompt = build_agent_system_prompt(
             self.settings.get("username", ""), agent_notes=notes
         )
+
+        if sys.platform == "darwin":
+            system_prompt += (
+                "\n\n运行环境为 macOS，命令工具使用 /bin/sh（POSIX shell），"
+                "不是 Windows cmd 或 PowerShell。路径可能包含空格和中文，请正确引用。"
+                "应用自带的 Python 仅供应用内部使用；执行外部 python、pip 等命令前，"
+                "需要检查用户是否另行安装了相应工具，不要假定它们存在。"
+            )
 
         # 历史的处理方式（重要，和普通聊天不一样）：
         # 普通聊天把历史当"对话消息"原样发给模型（会话记忆）；
@@ -482,18 +519,21 @@ class XhanggeAgentWorker(QThread):
         # 本次用户的问题单独作为最后一条消息（Agent 唯一的"任务单"）
         from langchain_core.messages import HumanMessage
 
+        from agent_context.builder import (
+            build_agent_middlewares,
+            xhangge_decorate_user_text,
+        )
+
+        raw_work_dir = (self.settings.get("agent_work_dir", "") or "").strip()
         current_text = (
             self.api_messages[-1].get("content", "") if self.api_messages else ""
         )
+        # 状态栏：按开关给用户消息加时间戳前缀 / 追加系统状态（不进系统提示词）
+        current_text = xhangge_decorate_user_text(
+            current_text, self.settings, raw_work_dir or None
+        )
         lc_messages = [HumanMessage(content=current_text)]
 
-        # 2. 造模型、造工具、装上"高危操作要人工确认"的中间件
-        # fresh=True：Agent 每次任务现造一个新模型实例。
-        # 不用缓存的原因：Agent 在 asyncio 循环里跑，循环每次任务
-        # 都是新建的、跑完就关；缓存实例里的连接绑死在旧循环上，
-        # 第二次任务必炸（Event loop is closed 喵）。
-        # temperature=0：Agent 要的是"稳定地调对工具"，不是文采；
-        # 高温度下 7B 模型会时而调工具、时而嘴上答应不干活喵。
         llm = xhangge_get_llm(self.db, fresh=True, temperature=0)
         tools = xhangge_build_tools(
             self.db, self.session_id, self.settings, self._xhangge_report_step
@@ -501,11 +541,15 @@ class XhanggeAgentWorker(QThread):
         hitl = HumanInTheLoopMiddleware(
             {name: True for name in xhangge_config.XHANGGE_HITL_TOOLS}
         )
+        # HITL 在最前；随后挂上五状态栏 + 五层压缩（按设置开关）
+        middleware = [hitl] + build_agent_middlewares(
+            self.settings, model=llm, work_dir=raw_work_dir or None
+        )
         agent = create_agent(
             llm,
             tools,
             system_prompt=system_prompt,
-            middleware=[hitl],
+            middleware=middleware,
             checkpointer=InMemorySaver(),  # 中断/恢复需要它保存现场
         )
         config = {"configurable": {"thread_id": f"xhangge-agent-{self.session_id}"}}

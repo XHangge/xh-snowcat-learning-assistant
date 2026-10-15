@@ -22,11 +22,14 @@ xhangge_chat_service —— 普通聊天服务（和大模型对话的"传令兵
 和以前完全一样，所以界面层的代码也不用改。
 """
 
+import asyncio
+
 import requests
 from PySide6.QtCore import QThread, Signal
 
 from config import xhangge_settings as xhangge_config
 from services.xhangge_llm_router import xhangge_to_langchain_messages
+from services.xhangge_ollama_deploy import xhangge_model_name_matches
 
 
 def _xhangge_chunk_text(chunk):
@@ -97,6 +100,7 @@ class XhanggeChatWorker(QThread):
         self.backend_label = backend_label
         # 用户是否请求了"停止生成"
         self._stop_requested = False
+        self._stream = None
 
     # --------------------------------------------------------
     # 对外方法
@@ -115,6 +119,13 @@ class XhanggeChatWorker(QThread):
         它内部会帮我们收拾，所以这里不用再手动关连接。）
         """
         self._stop_requested = True
+        stream = self._stream
+        close = getattr(stream, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
 
     # --------------------------------------------------------
     # 线程主体（worker.start() 之后，这段代码在后台线程里运行）
@@ -127,7 +138,8 @@ class XhanggeChatWorker(QThread):
             lc_messages = xhangge_to_langchain_messages(self.messages)
 
             # ---- 2. 流式请求：边生成边收，不等模型全部想完 ----
-            for chunk in self.llm.stream(lc_messages):
+            self._stream = self.llm.stream(lc_messages)
+            for chunk in self._stream:
                 # 用户点了停止，立刻退出循环
                 if self._stop_requested:
                     break
@@ -140,6 +152,8 @@ class XhanggeChatWorker(QThread):
             # 把已生成的完整文字（可能是全部，也可能是停止前的部分）交给界面保存
             self.stream_finished.emit(full_text)
 
+        except (GeneratorExit, asyncio.CancelledError):
+            self.stream_finished.emit(full_text)
         except Exception as e:
             # 这里统一捕获所有异常。
             # 为什么不像以前那样分门别类地 except：
@@ -148,6 +162,8 @@ class XhanggeChatWorker(QThread):
             # 一个个列出来既列不全也没必要。
             # 改成统一捕获，再从错误文字里认出最常见的几种情况给出人话提示。
             self.stream_error.emit(self._xhangge_friendly_error(e))
+        finally:
+            self._stream = None
 
     def _xhangge_friendly_error(self, error):
         """把技术性的报错翻译成用户看得懂的话。
@@ -239,7 +255,7 @@ def check_ollama_status(base_url=None, model=None):
         # 解析模型列表，例如 ["qwen2.5:7b", "bge-m3:latest"]
         names = [m.get("name", "") for m in resp.json().get("models", [])]
         # 名字完全相同，或是同名带变体后缀（如 qwen2.5:7b-q4）都算可用
-        model_ready = any(n == model or n.startswith(model + "-") for n in names)
+        model_ready = any(xhangge_model_name_matches(n, model) for n in names)
         return True, model_ready
     except requests.RequestException:
         # 连不上、超时等一切网络问题，都视为服务不在线

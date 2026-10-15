@@ -137,16 +137,15 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 ## 运行软件
 
-### macOS（推荐：双击启动）
+### macOS（独立应用，推荐）
 
-项目里自带一个叫 **snowcat** 的启动器（`snowcat.app`），双击它即可：
+`dist/snowcat.app` 是为 Apple Silicon macOS 构建的自包含应用：运行时不需要预装 Python，也不依赖源码目录或 `.venv`。把整个 `snowcat.app` 拖到“应用程序”即可启动。
 
-- 菜单栏和 Dock 会显示 **snowcat** 和猫娘图标（而不是「Python」）；
-- 它会自动用项目的虚拟环境原生（arm64）运行，双击和命令行行为完全一致。
+首次打开若 macOS 提示无法验证开发者，可在 Finder 中右键应用选择“打开”，确认后即可；当前构建使用本地 ad-hoc 签名，未使用 Apple Developer ID 公证。
 
-把 `snowcat.app` 拖进程序坞、或在桌面创建替身，就是你的快捷方式。
+应用仍需要单独安装并启动 Ollama；模型不会打进应用包。程序数据保存在 `~/.xh_snowcat/`，不会写入只读的 `.app` 内部。
 
-命令行启动也可以：
+开发模式仍可使用项目内的 `snowcat.app` 启动器或命令行：
 
 ```bash
 cd /path/to/xh-snowcat-learning-assistant
@@ -178,51 +177,42 @@ Ollama 没开也不会崩溃，会有友好的提示弹窗告诉你怎么办。
 4. **Agent**：⚙️ 设置 → 🤖 Agent 喵 → 选一个工作目录（建议建个空文件夹）→ 聊天区点开「🤖 Agent 喵」→ 说「在工作目录里创建一个学习计划.txt」→ 确认弹窗点同意/拒绝都试试。
 5. **换模型**：⚙️ 设置 → 🧠 模型喵 → 一键下载别的本地模型，或填在线 API。
 
-## 项目结构说明（目前架构有点乱，后续会对当前架构进行优化，现在能跑就行，，，，）
+## 项目结构说明
 
 ```text
 xh-snowcat-learning-assistant/
-├── main.py                       # 程序入口（splash → 主窗口 → 启动检查 + 状态预探测）
+├── main.py                       # 程序入口（splash → 主窗口 → 启动检查；--selftest 自检）
 ├── requirements.txt              # 依赖清单（版本锁定）
-├── snowcat.spec                  # PyInstaller 打包配置（含体积优化排除表）
-├── snowcat.app/                  # macOS 双击启动器（菜单栏显示 snowcat）
-├── local_model/                  # 本地 gguf 模型目录（「一键部署」下载到这里）
-├── assets/
-│   ├── icon.png / icon.icns      # 应用图标（猫娘）
-│   ├── xhangge_splash_text.png   # 启动画面艺术字
-│   ├── xhangge_cursor_*.png      # 粉色光标（猫爪 / 小手 / I型 / 双向箭头 / 对勾）
-│   └── xhangge_catgirl/          # 猫娘形象素材（头像/立绘/跑步动画）
+├── snowcat.spec                  # PyInstaller 打包配置（Apple Silicon 独立 .app）
+├── assets/                       # 图标、光标、猫娘素材
 ├── config/                       # 配置层：全局参数 + 全部提示词
-│   ├── xhangge_settings.py       #   路径、上限、默认值、gguf 下载地址
-│   └── xhangge_prompts.py        #   人设、学习模式、技能、Agent、RAG、重排模板
-├── models/                       # 数据层：SQLite + 数据结构
-│   ├── xhangge_db.py             #   会话/消息/知识库/模型配置 全部表操作
-│   └── xhangge_schemas.py        #   数据类（知识库信息、检索片段等）
-├── services/                     # 服务层：所有 AI 逻辑（界面不碰这些）
-│   ├── xhangge_chat_service.py   #   聊天线程（流式 + 错误翻译）
-│   ├── xhangge_llm_router.py     #   模型路由（本地/在线互斥、热切换）
-│   ├── xhangge_ollama_deploy.py  #   Ollama 安装 / 模型下载 / 状态探测（带缓存）
-│   ├── xhangge_skill_service.py  #   学习文档技能（关键词识别、消息组装）
-│   ├── xhangge_kb_service.py     #   知识库（解析/语义切块/混合检索+重排/删除）
-│   └── xhangge_agent_service.py  #   Agent（七工具、围栏、沙箱、HITL）
-├── gui/                          # 界面层：只负责显示和转发事件
-│   ├── xhangge_main_window.py    #   主窗口（圆角、调度、信号中枢、主题淡入淡出）
-│   ├── xhangge_chat_area.py      #   聊天气泡、输入栏、工具条、吸底滚动
-│   ├── xhangge_sidebar.py        #   侧边栏（会话列表 + 学习模式）
-│   ├── xhangge_settings_page.py  #   ⚙️ 设置窗口（六页）
-│   ├── xhangge_kb_page.py        #   📚 知识库窗口 + 绑定会话弹窗
-│   ├── xhangge_dialogs.py        #   各类可爱弹窗（含 HITL 确认）
-│   ├── xhangge_themes.py         #   三套主题（模板 + 配色生成）
-│   ├── xhangge_cute_progress.py  #   可爱进度条
-│   ├── xhangge_avatars.py        #   圆形头像工具 + 粉色光标
-│   ├── xhangge_resize.py         #   无边框窗口拖边缘调整大小
-│   └── xhangge_splash.py         #   启动画面
-└── tools/                        # 工具
-    ├── xhangge_eval.py           #   RAG 检索召回评测脚本
-    └── xhangge_eval_data.py      #   评测语料 + 100 条 QA
+│   ├── xhangge_settings.py       #   路径、上限、默认值、上下文/RAG 开关
+│   └── xhangge_prompts.py        #   人设、学习模式、技能、Agent、RAG 模板
+├── models/                       # 数据层：SQLite + 数据结构（含 snowcoding 课程表）
+├── services/                     # 服务层：聊天/模型路由/Ollama/技能/知识库/Agent
+│   ├── xhangge_kb_service.py     #   知识库（解析/切块/混合检索/rerank）
+│   └── xhangge_agent_service.py  #   Agent（工具、围栏、HITL）
+├── agent_context/                # Agent 上下文管理（独立包）
+│   ├── status.py                 #   五状态栏：时间戳/工具计数/TODO/详细错误/系统状态
+│   ├── compaction.py             #   五层压缩：预算/噪声/API预留/归档摘要/全量压缩+熔断
+│   └── builder.py                #   按设置开关组装 middleware
+├── snowcoding/                   # 实践式代码教学模式（独立包）
+│   ├── agents/  tools/  skills/  #   教学 agent / 工具 / 13 个技术栈脚手架
+│   └── state.py  prompts.py      #   课程状态机 / 教学提示词
+├── gui/                          # 界面层：只负责显示和转发事件（设置窗共七页）
+├── tests/                        # 平台单元测试
+└── tools/                        # 开发工具：构建、自检、回归、RAG 评测
 ```
 
-分层规矩：`gui` 只显示和转发；AI 逻辑全在 `services`；数据全在 `models`；参数和提示词全在 `config`。想改行为先去对应层找哦。
+分层规矩：`gui` 只显示和转发；AI 逻辑在 `services` / `agent_context` / `snowcoding`；数据在 `models`；参数和提示词在 `config`。
+
+### 知识库检索流程（真实 RAG）
+
+文档切块后用 bge-m3 向量化存入 ChromaDB；提问时 Chroma 向量召回 + jieba 分词的 rank_bm25 稀疏召回，RRF 融合取 top30，交给在线 rerank 模型（bge-reranker，在「⚙️ 设置 → 🧩 高级喵」配置）精排出 top10，直接拼入提示词回答。未配置 rerank 时退回本地重排，召回仍是真实向量与 BM25。
+
+### Agent 上下文管理
+
+五种状态栏和五层压缩都能在「🧩 高级喵」页独立开关。时间戳与系统状态写在用户消息里而非系统提示词；第 3 层「API 层微压缩」依赖服务端上下文编辑，当前的 Ollama / OpenAI 兼容模型不支持，默认关闭，开启时使用本地等效清理。
 
 ## 数据保存位置
 
@@ -241,13 +231,24 @@ xh-snowcat-learning-assistant/
 
 ## 打包成桌面程序
 
-macOS（进入项目目录、激活虚拟环境后）：
+macOS（原生 Apple Silicon Python 3.12，进入项目目录并安装 `requirements.txt` 后）：
 
 ```bash
-pyinstaller snowcat.spec --noconfirm
+.venv/bin/python tools/build_macos.py
 ```
 
-完成后在 `dist/snowcat.app` 拿到自包含的应用（约 240MB），拷到别的 Mac（需同样装好 Ollama 和模型）也能跑。spec 里维护着一张「运行时不会加载」的重依赖排除表（onnxruntime、kubernetes、torch 等），能给包省下约 200MB。
+脚本依次检查依赖、运行 PyInstaller、验证签名并执行冻结应用自检；成功后交付 `dist/snowcat.app`（约 335MB）。目标为当前 Apple Silicon / macOS 15.6 设备，尚未声明 Intel 或旧版系统兼容。应用包含 Python、Qt 及业务运行依赖，但不包含 Ollama 和模型。
+
+回归检查：
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen .venv/bin/python main.py --selftest --selftest-output build/selftest-source.json
+# 需要本机已运行 Ollama，并已安装 qwen2.5:7b 与 bge-m3
+./dist/snowcat.app/Contents/MacOS/snowcat --selftest --selftest-ollama --selftest-output build/selftest-app.json
+```
+
+自检使用临时数据库、设置与知识库，不修改已有聊天记录。在线 API 需要用户自己的可用配置；自检不使用用户密钥发起付费请求。
 
 Windows 用户可以用：
 

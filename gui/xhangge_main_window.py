@@ -57,6 +57,7 @@ from services.xhangge_skill_service import (
     build_skill_messages,
     xhangge_detect_skill,
 )
+from snowcoding.agents.xhangge_coding_agent import XhanggeSnowcodingWorker
 
 
 def xhangge_time_stamp():
@@ -152,7 +153,10 @@ class XhanggeTitleBar(QFrame):
         self._window.xhangge_toggle_maximize()
 
 
-class XhanggeMainWindow(QMainWindow):
+from services.xhangge_worker_lifecycle import XhanggeWorkerOwner
+
+
+class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
     """主窗口：组装所有控件 + 处理所有业务逻辑。"""
 
     def __init__(self, settings):
@@ -372,6 +376,23 @@ class XhanggeMainWindow(QMainWindow):
             self.chat_area.set_mode("chat")
             # 不 return，继续往下走普通聊天流程
 
+        # ---- snowcoding 模式：实践式代码教学（回合制 agent）----
+        if state.chat_mode == "snowcoding":
+            course = self.db.xhangge_get_course(self.current_session_id)
+            project_dir = (course.project_dir if course else "") or ""
+            if project_dir:
+                self._start_snowcoding_stream(text)
+                return
+            show_warning_dialog(
+                self,
+                "项目目录不见了喵",
+                "这个会话还是 snowcoding 模式，但项目目录没了喵。\n"
+                "雪花喵先按普通聊天回答，重新点「💻 snowcoding 喵」选个目录再学喵～",
+            )
+            self.db.xhangge_set_session_mode(self.current_session_id, "chat")
+            self.chat_area.set_mode("chat")
+            # 不 return，继续走普通聊天流程
+
         self.chat_area.begin_assistant_message()
         self._enter_streaming_ui_state()
 
@@ -444,8 +465,42 @@ class XhanggeMainWindow(QMainWindow):
         # Agent 特有的两个：步骤汇报 + 人工确认请求
         self._worker.step_received.connect(self._on_agent_step)
         self._worker.hitl_requested.connect(self._on_hitl_requested)
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._xhangge_track_worker(self._worker)
         self._worker.start()
+
+    def _start_snowcoding_stream(self, text):
+        """启动一轮 snowcoding 教学（snowcoding 模式下用户发消息走这里）。
+
+        回合制：和 Agent 一样先立步骤卡片 + 回答气泡；教学对话历史作为真实
+        上下文带入，系统提示词、工具、HITL 由 XhanggeSnowcodingWorker 组装。
+        """
+        course = self.db.xhangge_get_course(self.current_session_id)
+        project_dir = (course.project_dir if course else "") or ""
+
+        self.chat_area.begin_agent_steps()
+        self.chat_area.begin_assistant_message(hint="*雪花喵备课中喵... 💻🐾*")
+        self._enter_streaming_ui_state()
+        # 运行期间让 snowcoding 按钮可点，用户再点一下即可停止
+        self.chat_area.set_mode_btn_enabled(True)
+
+        history = self.db.get_messages(self.current_session_id)
+        self._worker = XhanggeSnowcodingWorker(
+            self.db, self.current_session_id, history,
+            self.xhangge_all_settings, course, project_dir,
+        )
+        self._worker.chunk_received.connect(self._on_chunk)
+        self._worker.stream_finished.connect(self._on_stream_finished)
+        self._worker.stream_error.connect(self._on_stream_error)
+        self._worker.step_received.connect(self._on_agent_step)
+        self._worker.hitl_requested.connect(self._on_hitl_requested)
+        self._worker.course_updated.connect(self._on_course_updated)
+        self._xhangge_track_worker(self._worker)
+        self._worker.start()
+
+    def _on_course_updated(self):
+        """snowcoding 大纲/章节进度变化：刷新会话列表（标题可能变）等。"""
+        # 进度已持久化到数据库；这里刷新会话列表即可，下次打开自动恢复。
+        self._refresh_sessions()
 
     def _on_agent_step(self, icon, text):
         """Agent 汇报了一步 → 加进步骤卡片。"""
@@ -457,6 +512,10 @@ class XhanggeMainWindow(QMainWindow):
         弹确认窗（模态）：用户点了按钮才返回，
         把结果喂回 worker，Agent 才会继续跑或放弃这个操作。
         """
+        if self._xhangge_closing:
+            if self._worker is not None:
+                self._worker.provide_hitl_decision(False, "正在关闭应用")
+            return
         approve = show_hitl_dialog(self, label, target, preview)
         if self._worker is not None:
             self._worker.provide_hitl_decision(
@@ -464,13 +523,13 @@ class XhanggeMainWindow(QMainWindow):
             )
 
     def _on_mode_switched(self, mode_key):
-        """用户切了 Chat / Agent。
+        """用户切了 Chat / Agent / snowcoding（三者互斥）。
 
-        两条门控规则：
-        1. 想开 Agent 但没有工作区 → 弹提示，保持 chat 不激活；
-        2. Agent 正在跑时切回 chat → 直接中断当前 Agent 任务。
+        门控规则：
+        1. 开 Agent/snowcoding 前要有可用的目录，没有就拦住并弹回 chat；
+        2. 正在跑时切回 chat → 中断当前任务。
         """
-        # 关掉 Agent（切回 chat）：如果 Agent 正在跑，先中断它
+        # 关掉当前模式（切回 chat）：若有任务在跑，先中断它
         if mode_key == "chat" and isinstance(self._worker, XhanggeAgentWorker):
             self._worker.request_stop()
             self.db.xhangge_set_session_mode(self.current_session_id, "chat")
@@ -487,12 +546,59 @@ class XhanggeMainWindow(QMainWindow):
                     "她才敢帮你改文件、跑命令喵～\n\n"
                     "选好工作区之后，再回来点「🤖 Agent 喵」就能开啦。",
                 )
-                # 保持 chat 模式：把按钮弹回去（set_mode 内部屏蔽信号，不会死循环）
+                self.chat_area.set_mode("chat")
+                self.db.xhangge_set_session_mode(self.current_session_id, "chat")
+                return
+
+        # 想开 snowcoding：选项目目录 + 检查在线 API + 建课程 + 问"想学什么"
+        if mode_key == "snowcoding":
+            if not self._xhangge_activate_snowcoding():
                 self.chat_area.set_mode("chat")
                 self.db.xhangge_set_session_mode(self.current_session_id, "chat")
                 return
 
         self.db.xhangge_set_session_mode(self.current_session_id, mode_key)
+
+    def _xhangge_activate_snowcoding(self):
+        """激活 snowcoding：选项目目录、检查模型、建课程、问想学什么。
+
+        返回 True 表示激活成功；False 表示用户取消/未满足条件（调用方会弹回 chat）。
+        """
+        # 1. 选项目目录（snowcoding 独立于 Agent 工作目录）
+        existing = self.db.xhangge_get_course(self.current_session_id)
+        start_dir = (existing.project_dir if existing else "") or ""
+        project_dir = QFileDialog.getExistingDirectory(
+            self, "给 snowcoding 选一个项目目录喵（练习代码都放这里）", start_dir
+        )
+        if not project_dir:
+            return False  # 用户取消了选目录
+
+        # 2. 建议用在线 API：本地 7B 代码能力有限
+        if self.db.xhangge_get_active_model_config() is None:
+            go_settings = show_confirm_dialog(
+                self,
+                "建议配在线 API 喵",
+                "snowcoding 要写/批改代码，本地小模型可能力不从心喵。\n"
+                "强烈建议去「⚙️ 设置 → 🧠 模型喵」配一个在线 API"
+                "（如 DeepSeek）再用，质量会好很多。\n\n"
+                "点「确定」去设置；点「取消」就先用当前模型凑合着学喵。",
+            )
+            if go_settings:
+                self.xhangge_open_settings()
+                # 配完没配、要不要继续都交回用户：这里不强制，继续用当前模型激活
+
+        # 3. 建/更新课程行（记住项目目录）
+        self.db.xhangge_ensure_course(self.current_session_id, project_dir)
+
+        # 4. 课程还没开始（phase=ask 且没有大纲）→ 问一句"想学什么"
+        course = self.db.xhangge_get_course(self.current_session_id)
+        if course is not None and course.phase == "ask" and not course.chapters:
+            opening = "你想学什么知识喵？💻\n（告诉我方向就行，不确定的话我先带你看看整个技术栈地图喵～）"
+            self.db.add_message(self.current_session_id, "assistant", opening)
+            self.chat_area.begin_assistant_message()
+            self.chat_area.append_chunk(opening)
+            self.chat_area.finish_assistant_message()
+        return True
 
     # ============================================================
     # 后台线程的启动 / 收尾（普通聊天和学习技能共用）
@@ -530,7 +636,7 @@ class XhanggeMainWindow(QMainWindow):
         self._worker.stream_finished.connect(self._on_stream_finished)
         self._worker.stream_error.connect(self._on_stream_error)
         # 线程真正结束后自动清理对象，防止内存泄漏
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._xhangge_track_worker(self._worker)
         self._worker.start()
 
     # ============================================================
@@ -895,11 +1001,12 @@ class XhanggeMainWindow(QMainWindow):
     # 退出清理
     # ============================================================
     def closeEvent(self, event):
-        """关闭窗口时：停掉还在生成的线程、关闭数据库，干干净净地退出。"""
-        if self._worker is not None:
-            self._worker.request_stop()
-            # 最多等 3 秒，避免卡住退出
-            self._worker.wait(3000)
-            self._worker = None
-        self.db.close()
+        """关闭窗口时先让所有后台线程自然结束，再关闭 SQLite。"""
+        self._xhangge_closing = True
+        if self._xhangge_wait_before_close(self.close, include_children=True):
+            event.ignore()
+            return
+        if not getattr(self, "_xhangge_db_closed", False):
+            self.db.close()
+            self._xhangge_db_closed = True
         super().closeEvent(event)

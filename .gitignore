@@ -11,6 +11,13 @@ __pycache__/
 build/
 dist/
 *.spec
+!snowcat.spec
+
+# Local credentials and application data
+.env
+.env.*
+!.env.example
+.xh_snowcat/
 
 # IDE / 系统文件
 .idea/

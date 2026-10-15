@@ -141,6 +141,8 @@ def show_star_dialog(parent):
 
 def show_warning_dialog(parent, title, text):
     """警告弹窗：出问题时用（比如 Ollama 没启动）。"""
+    dlg = CuteDialog(parent, width=400)
+    dlg.setWindowTitle(title)
     emoji_label = QLabel("😿")
     emoji_label.setObjectName("DialogEmoji")
     emoji_label.setAlignment(Qt.AlignmentFlag.AlignCenter)

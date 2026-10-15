@@ -299,38 +299,75 @@ class XhanggeChatArea(QWidget):
         self.skill_btn.clicked.connect(self._show_skill_menu)
         layout.addWidget(self.skill_btn)
 
+        # ---- snowcoding 实践式代码教学开关（和 Agent 互斥）----
+        self.snow_btn = QPushButton("💻 snowcoding 喵")
+        self.snow_btn.setObjectName("CapsuleBtn")
+        self.snow_btn.setCursor(xhangge_hand_cursor())
+        self.snow_btn.setCheckable(True)
+        self.snow_btn.setToolTip(
+            "开着 = 💻 实践式代码教学：选个项目目录，按章学编程，\n"
+            "边讲边写、生成挖空练习、读你的代码批改喵"
+        )
+        self.snow_btn.toggled.connect(self._on_snow_toggled)
+        layout.addWidget(self.snow_btn)
+
         layout.addStretch(1)  # 弹簧：按钮靠左，右边留白
         return bar
 
     # ============================================================
-    # Chat / Agent 模式开关
+    # Chat / Agent / snowcoding 模式开关（三者互斥）
     # ============================================================
     def _on_mode_toggled(self, checked):
-        """模式按钮被点了一下：换文字 + 通知外面（主窗口会存进数据库）。"""
-        # Agent 按下时换个配色感：文字变成「工作中」的样子
+        """Agent 按钮被点：换文字 + 通知外面。开 Agent 时自动关 snowcoding。"""
+        if checked and self.snow_btn.isChecked():
+            self.snow_btn.blockSignals(True)
+            self.snow_btn.setChecked(False)
+            self.snow_btn.setText("💻 snowcoding 喵")
+            self.snow_btn.blockSignals(False)
         self.mode_btn.setText("🤖 Agent 喵 · 已开启" if checked else "🤖 Agent 喵")
         self.mode_switched.emit("agent" if checked else "chat")
+
+    def _on_snow_toggled(self, checked):
+        """snowcoding 按钮被点：开 snowcoding 时自动关 Agent。"""
+        if checked and self.mode_btn.isChecked():
+            self.mode_btn.blockSignals(True)
+            self.mode_btn.setChecked(False)
+            self.mode_btn.setText("🤖 Agent 喵")
+            self.mode_btn.blockSignals(False)
+        self.snow_btn.setText(
+            "💻 snowcoding 喵 · 已开启" if checked else "💻 snowcoding 喵"
+        )
+        self.mode_switched.emit("snowcoding" if checked else "chat")
 
     def set_mode(self, mode_key):
         """把模式按钮设成某个状态（切换会话时恢复它上次的模式用）。
 
+        三模式互斥：chat / agent / snowcoding。
         blockSignals：恢复界面状态不该触发"用户切换了模式"的信号，
         不然一切会话就把数据库里存的模式改没了。
         """
         self.mode_btn.blockSignals(True)
+        self.snow_btn.blockSignals(True)
         self.mode_btn.setChecked(mode_key == "agent")
         self.mode_btn.setText(
             "🤖 Agent 喵 · 已开启" if mode_key == "agent" else "🤖 Agent 喵"
         )
+        self.snow_btn.setChecked(mode_key == "snowcoding")
+        self.snow_btn.setText(
+            "💻 snowcoding 喵 · 已开启" if mode_key == "snowcoding"
+            else "💻 snowcoding 喵"
+        )
         self.mode_btn.blockSignals(False)
+        self.snow_btn.blockSignals(False)
 
     def set_mode_btn_enabled(self, enabled):
-        """单独控制「Agent 喵」按钮能不能点。
+        """单独控制「Agent 喵」「snowcoding 喵」按钮能不能点。
 
-        Agent 运行期间要能再点它一下来停止任务，所以这里给主窗口
-        一个单独的开关，别被 set_streaming() 里"生成中禁用按钮"的逻辑带走。
+        Agent / snowcoding 运行期间要能再点它一下来停止任务，所以这里给
+        主窗口一个单独的开关，别被 set_streaming() 里"生成中禁用按钮"的逻辑带走。
         """
         self.mode_btn.setEnabled(enabled)
+        self.snow_btn.setEnabled(enabled)
 
     # ============================================================
     # Agent 步骤卡片（Agent 干活时显示"它正在做什么"）
@@ -438,6 +475,7 @@ class XhanggeChatArea(QWidget):
         # 又叠加启动一次文档生成 / 切到 Agent，状态会乱套
         self.skill_btn.setEnabled(not streaming)
         self.mode_btn.setEnabled(not streaming)
+        self.snow_btn.setEnabled(not streaming)
         # 手动刷新样式（改 property 后 Qt 不会自动重算 QSS，要"擦一遍再画一遍"）
         self.send_btn.style().unpolish(self.send_btn)
         self.send_btn.style().polish(self.send_btn)

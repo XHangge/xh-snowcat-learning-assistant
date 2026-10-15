@@ -163,6 +163,23 @@ class XhanggeDatabase:
             )
             """
         )
+        # snowcoding 实践式代码教学的课程状态（一个会话一门课）。
+        # outline_json 存章节数组 [{"title","done"}, ...]。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS xhangge_coding_courses (
+                session_id      INTEGER PRIMARY KEY,
+                project_dir     TEXT    NOT NULL DEFAULT '',
+                topic           TEXT    NOT NULL DEFAULT '',
+                phase           TEXT    NOT NULL DEFAULT 'ask',
+                outline_json    TEXT    NOT NULL DEFAULT '[]',
+                current_chapter INTEGER NOT NULL DEFAULT 0,
+                updated_at      TEXT    NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
         self._conn.commit()
 
     def _xhangge_migrate(self):
@@ -382,12 +399,12 @@ class XhanggeDatabase:
         )
 
     def xhangge_set_session_mode(self, session_id, chat_mode):
-        """记住这个会话用的是 Chat 还是 Agent 模式。
+        """记住这个会话用的是 Chat / Agent / snowcoding 模式。
 
-        参数 chat_mode 只接受 'chat' 或 'agent'，
+        参数 chat_mode 只接受 'chat' / 'agent' / 'snowcoding'，
         传别的值一律当成 'chat'（防御性处理，避免脏数据进库）。
         """
-        mode = chat_mode if chat_mode in ("chat", "agent") else "chat"
+        mode = chat_mode if chat_mode in ("chat", "agent", "snowcoding") else "chat"
         self._conn.execute(
             "UPDATE sessions SET xhangge_chat_mode = ? WHERE id = ?",
             (mode, session_id),
@@ -406,6 +423,108 @@ class XhanggeDatabase:
             (1 if enabled else 0, session_id),
         )
         self._conn.commit()
+
+    # --------------------------------------------------------
+    # snowcoding 课程状态（一个会话一门课）
+    # --------------------------------------------------------
+    def xhangge_get_course(self, session_id):
+        """读取某会话的 snowcoding 课程状态；没有则返回 None。"""
+        import json
+
+        from snowcoding.state import XhanggeCourseState
+
+        row = self._conn.execute(
+            "SELECT project_dir, topic, phase, outline_json, current_chapter "
+            "FROM xhangge_coding_courses WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            chapters = json.loads(row["outline_json"] or "[]")
+        except (ValueError, TypeError):
+            chapters = []
+        return XhanggeCourseState(
+            session_id=session_id,
+            project_dir=row["project_dir"] or "",
+            topic=row["topic"] or "",
+            phase=row["phase"] or "ask",
+            chapters=chapters if isinstance(chapters, list) else [],
+            current_chapter=row["current_chapter"] or 0,
+        )
+
+    def xhangge_ensure_course(self, session_id, project_dir):
+        """激活 snowcoding 时建/更新课程行（记住项目目录，阶段回到 ask）。"""
+        existing = self._conn.execute(
+            "SELECT session_id FROM xhangge_coding_courses WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is None:
+            self._conn.execute(
+                "INSERT INTO xhangge_coding_courses "
+                "(session_id, project_dir, topic, phase, outline_json, "
+                "current_chapter, updated_at) VALUES (?, ?, '', 'ask', '[]', 0, ?)",
+                (session_id, project_dir or "", self._now()),
+            )
+        else:
+            # 复开：只更新项目目录，保留已有大纲/进度
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET project_dir = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (project_dir or "", self._now(), session_id),
+            )
+        self._conn.commit()
+
+    def xhangge_set_course_phase(self, session_id, phase, topic=None):
+        """更新课程阶段（可选同时更新 topic）。"""
+        if topic is None:
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET phase = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (phase, self._now(), session_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET phase = ?, topic = ?, "
+                "updated_at = ? WHERE session_id = ?",
+                (phase, topic, self._now(), session_id),
+            )
+        self._conn.commit()
+
+    def xhangge_save_course_outline(self, session_id, title, chapter_titles):
+        """登记大纲：章节标题列表 → [{"title","done"}]，进度设到第 1 章，阶段 outline。"""
+        import json
+
+        chapters = [{"title": t, "done": False} for t in chapter_titles]
+        topic = (title or "").strip()
+        self._conn.execute(
+            "UPDATE xhangge_coding_courses SET outline_json = ?, current_chapter = 1, "
+            "phase = 'outline', topic = CASE WHEN ? = '' THEN topic ELSE ? END, "
+            "updated_at = ? WHERE session_id = ?",
+            (json.dumps(chapters, ensure_ascii=False), topic, topic,
+             self._now(), session_id),
+        )
+        self._conn.commit()
+
+    def xhangge_set_course_chapter(self, session_id, index):
+        """推进到第 index 章（1-based）；把之前的章标记完成。越界返回 False。"""
+        import json
+
+        course = self.xhangge_get_course(session_id)
+        if course is None or not course.chapters:
+            return False
+        if index < 1 or index > len(course.chapters):
+            return False
+        chapters = course.chapters
+        for i, ch in enumerate(chapters, start=1):
+            ch["done"] = i < index
+        self._conn.execute(
+            "UPDATE xhangge_coding_courses SET outline_json = ?, current_chapter = ?, "
+            "phase = 'outline', updated_at = ? WHERE session_id = ?",
+            (json.dumps(chapters, ensure_ascii=False), index, self._now(), session_id),
+        )
+        self._conn.commit()
+        return True
 
     def xhangge_get_session_kb_ids(self, session_id):
         """查这个会话绑定了哪几个知识库，返回 id 列表（可能是空列表）"""

@@ -82,7 +82,10 @@ def _xhangge_fmt_size(n):
     return f"{n}B"
 
 
-class XhanggeKbDialog(QDialog):
+from services.xhangge_worker_lifecycle import XhanggeWorkerOwner
+
+
+class XhanggeKbDialog(XhanggeWorkerOwner, QDialog):
     """知识库管理窗口。"""
 
     # 关窗时告诉主窗口"绑定/开关可能有变化，刷新一下"（暂时没人监听也留着，第5步会用到）
@@ -732,7 +735,7 @@ class XhanggeKbDialog(QDialog):
         self._import_worker.import_progress.connect(self._on_import_progress)
         self._import_worker.import_finished.connect(self._on_import_finished)
         self._import_worker.file_registered.connect(self._on_file_registered)
-        self._import_worker.finished.connect(self._import_worker.deleteLater)
+        self._xhangge_track_worker(self._import_worker)
         self._import_worker.start()
 
     def _on_import_progress(self, percent, label):
@@ -749,6 +752,8 @@ class XhanggeKbDialog(QDialog):
 
     def _on_import_finished(self, ok, message):
         """一个文件导完了：报信（失败才弹窗），接着导下一个。"""
+        if self._xhangge_closing:
+            return
         self._import_worker = None
         if not ok:
             show_warning_dialog(self, "导入没成功喵", message)
@@ -835,17 +840,19 @@ class XhanggeKbDialog(QDialog):
     def _bar_mouse_release(self, event):
         self._drag_pos = None
 
-    def closeEvent(self, event):
-        """关窗前：把正在导入的线程停干净（不然信号会打到已销毁的界面上）。"""
-        if self._import_worker is not None:
-            self._import_worker.import_progress.disconnect(self._on_import_progress)
-            self._import_worker.import_finished.disconnect(self._on_import_finished)
-            self._import_worker.request_stop()
-            self._import_worker.wait(5000)
-            self._import_worker = None
+    def done(self, result):
+        """所有关闭入口都等待正在导入的线程完成清理。"""
+        self._xhangge_closing = True
+        self._import_queue.clear()
+        if self._xhangge_wait_before_close(lambda: self.done(result)):
+            return
         self.import_progress.xhangge_reset()
         self.capacity_bar.xhangge_reset()
-        super().closeEvent(event)
+        super().done(result)
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.reject()
 
 
 class XhanggeKbBindDialog(QDialog):
@@ -921,7 +928,7 @@ class XhanggeKbBindDialog(QDialog):
             " border: 2px solid #FF9EC4; border-radius: 6px; background: #FFFFFF; }"
             # 勾选态：浅粉底 + 粉色对勾；即使对勾图没加载，浅粉底也能看出已勾选
             "QCheckBox::indicator:checked { background: #FFE4EF;"
-            f" image: url({check_path}); "
+            f' image: url("{check_path}"); '
             "}"
         )
         sessions = self.db.list_sessions()

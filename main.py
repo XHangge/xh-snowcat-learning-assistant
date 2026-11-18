@@ -21,8 +21,46 @@ import 是要花时间的（Qt 界面模块加载约半秒）。
 现在先弹 splash 再导入，用户双击的第一帧就有画面了喵。
 """
 
+import importlib.util
+import os
 import sys
 from pathlib import Path
+
+
+def _xhangge_fix_proxy_env():
+    """本机 Ollama 必须直连：把 localhost 加进 NO_PROXY。
+
+    另外，httpx 一看到 SOCKS 形式的 ALL_PROXY 就会在建客户端时加载 socksio，
+    没装就直接报错（连本机 Ollama 也失败）。没有 socksio 时去掉 SOCKS 代理，
+    HTTP(S)_PROXY 仍然保留给在线 API 使用。
+    """
+    hosts = [h for h in os.environ.get("NO_PROXY", os.environ.get("no_proxy", "")).split(",") if h]
+    for host in ("localhost", "127.0.0.1", "::1"):
+        if host not in hosts:
+            hosts.append(host)
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(hosts)
+    if importlib.util.find_spec("socksio") is None:
+        for key in ("ALL_PROXY", "all_proxy"):
+            if os.environ.get(key, "").lower().startswith("socks"):
+                os.environ.pop(key, None)
+
+
+_xhangge_fix_proxy_env()
+
+
+def _xhangge_bundle_tiktoken():
+    """上下文用量估算用的 cl100k 编码表随应用打包，离线也能精确计数。"""
+    if os.environ.get("TIKTOKEN_CACHE_DIR"):
+        return
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    for candidate in (base / "assets" / "tiktoken",
+                      Path(sys.executable).resolve().parent.parent / "Resources" / "assets" / "tiktoken"):
+        if candidate.is_dir():
+            os.environ["TIKTOKEN_CACHE_DIR"] = str(candidate)
+            return
+
+
+_xhangge_bundle_tiktoken()
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont, QIcon

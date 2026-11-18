@@ -393,16 +393,185 @@ def run_checks(check, temp_path, with_ollama=False, screenshot_dir=None):
         assert "pong-a" in tool_msgs[0].content
         return "status middlewares, 5-layer compaction toggles, real jieba+bm25, online-rerank fallback"
 
+    class _SyncScheduler:
+        """同步执行的桩调度器：自检里后台记忆任务立即跑完，便于断言。"""
+
+        def submit(self, name, fn, *args, category=None, session_id=None, wait_idle=True, **kw):
+            class _Ctx:
+                cancelled = False
+
+                def progress(self, text):
+                    pass
+
+            fn(_Ctx(), *args, **kw)
+            return 1
+
+    class _HashEmbedder:
+        """确定性哈希向量：不连 Ollama 也能跑通长期记忆的向量存取。"""
+
+        def _vec(self, text):
+            import hashlib
+            vec = [0.0] * 64
+            for token in str(text):
+                vec[int(hashlib.md5(token.encode()).hexdigest(), 16) % 64] += 1.0
+            norm = sum(v * v for v in vec) ** 0.5 or 1.0
+            return [v / norm for v in vec]
+
+        def get_text_embedding(self, text):
+            return self._vec(text)
+
+        def get_query_embedding(self, text):
+            return self._vec(text)
+
+    def _memory_service(embedder=None, llm_factory=None, scheduler=None, tag="check"):
+        from cryptography.fernet import Fernet
+        from langchain_core.language_models.fake_chat_models import FakeListChatModel
+        from memory.service import XhanggeMemoryService
+
+        return XhanggeMemoryService(
+            memory_db_path=temp_path / f"mem-{tag}.db",
+            chroma_dir=temp_path / f"mem-{tag}-chroma",
+            entity_db_path=temp_path / f"entity-{tag}.db",
+            entity_key=Fernet.generate_key(),
+            embedder=embedder or _HashEmbedder(),
+            llm_factory=llm_factory or (lambda _db: FakeListChatModel(responses=["{}"] * 200)),
+            scheduler=scheduler or _SyncScheduler(),
+        )
+
+    def memory_system():
+        settings = cfg.load_xhangge_settings()
+        svc = _memory_service()
+        sid = db.create_session()
+        db.xhangge_set_session_memory_enabled(sid, True)
+        for user_text in ("我叫小明，我的生日是2001.06.20", "再强调一次，我叫小明"):
+            db.add_message(sid, "user", user_text)
+            db.add_message(sid, "assistant", "记住啦喵")
+            svc.on_turn_finished(db, sid, settings)
+        names = [e for e in svc.entities.list_entities() if "小明" in str(e.get("value", ""))]
+        assert names and names[0].get("status") == "confirmed", svc.entities.list_entities()
+        raw = (temp_path / "entity-check.db").read_bytes()
+        assert "小明".encode("utf-8") not in raw, "实体值未加密"
+        message = svc.build_memory_message(db, sid, "我叫什么名字？", settings)
+        assert message and "小明" in message, message
+        other = db.create_session()
+        db.xhangge_set_session_memory_enabled(other, True)
+        assert not svc.short_term(other)["confirmed_facts"], "会话短期记忆未隔离"
+        usage = svc.context_usage(db, sid, system_prompt="系统提示", messages=db.get_messages(sid),
+                                  window=32768)
+        assert usage["used"] > 0 and 0 < usage["ratio"] < 1
+        assert svc.budget._get_encoder() is not None, "tiktoken 编码表不可用（未随应用打包？）"
+        svc.on_session_deleted(sid)
+        return "short-term, encrypted entity confirm, retrieval gate, isolation, token budget"
+
+    def agent_runtime_flow():
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from agent_runtime.trace import XhanggeTraceStore
+        from agent_runtime.worker import XhanggeAgentRuntimeWorker
+
+        class StepModel(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "runtime-selftest"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                return ChatResult(generations=[ChatGeneration(
+                    message=AIMessage(content="这一步完成啦喵"))])
+
+        store = XhanggeTraceStore(temp_path / "trace-check.db")
+        results = {}
+        for tier, text in (("low", "你好呀"), ("high", "帮我写一篇关于春天的作文")):
+            sid = db.create_session()
+            db.add_message(sid, "user", text)
+            worker = XhanggeAgentRuntimeWorker(
+                db, sid, db.get_messages(sid),
+                dict(cfg.load_xhangge_settings(), agent_work_dir=str(temp_path)),
+                tier=tier, trace_store=store, embedder=False)
+            got = {"info": [], "finished": [], "errors": []}
+            worker.run_info.connect(got["info"].append)
+            worker.stream_finished.connect(got["finished"].append)
+            worker.stream_error.connect(got["errors"].append)
+            with patch("services.xhangge_llm_router.xhangge_get_llm",
+                       lambda _db, streaming=True, fresh=False, temperature=0.7: StepModel()):
+                worker.run()
+            assert not got["errors"] and got["finished"] and got["finished"][0], got
+            kinds = {e["kind"] for e in store.get_events(worker.run_id)}
+            assert {"run_start", "route", "run_end"} <= kinds, kinds
+            results[tier] = got["info"][0]["execution"]
+        assert results["low"] == "react" and results["high"] == "workflow", results
+        store.close()
+        return f"react + workflow runs with trace ({results})"
+
+    def safety_mechanisms():
+        from agent_safety import XhanggeSafetyCoordinator, XhanggeWorkspaceManager
+
+        coord = XhanggeSafetyCoordinator(db_path=temp_path / "safety-check.db")
+        lease = coord.acquire("task", "s1", expected_seconds=20)
+        assert lease is not None and lease.generation == 1
+        assert coord.acquire("task", "s1", expected_seconds=20) is None, "未过期租约被抢占"
+        assert coord.commit_result(lease, "ok") and coord.get_result("task", "s1")[1] == "ok"
+        coord.release(lease)
+        repo = temp_path / "safety repo"
+        repo.mkdir(exist_ok=True)
+        (repo / "a.py").write_text("print(1)\n", encoding="utf-8")
+        workspace = XhanggeWorkspaceManager(repo)
+        assert workspace.ensure_repo(ask_human=lambda question: True)
+        assert (repo / ".gitignore").is_file()
+        created = workspace.create_worktree("task", "s1")
+        assert created is not None and Path(created[0]).is_dir()
+        workspace.remove_worktree(created[0], created[1])
+        coord.close()
+        return "lease/generation/fencing, git repo init with .gitignore, worktree"
+
+    def live_runtime_and_memory():
+        settings = cfg.load_xhangge_settings()
+        from services.xhangge_llm_router import xhangge_get_llm
+        svc = _memory_service(
+            embedder=kb._xhangge_make_embedding(), tag="live",
+            llm_factory=lambda d: xhangge_get_llm(d, streaming=False, fresh=True, temperature=0))
+        sid = db.create_session()
+        db.xhangge_set_session_memory_enabled(sid, True)
+        db.add_message(sid, "user", "我叫小红，我在学 Python 循环")
+        db.add_message(sid, "assistant", "好的喵")
+        svc.on_turn_finished(db, sid, settings)
+        message = svc.build_memory_message(db, sid, "你还记得我叫什么吗？", settings)
+        assert message and "小红" in message, message
+
+        from agent_runtime.trace import XhanggeTraceStore
+        from agent_runtime.worker import XhanggeAgentRuntimeWorker
+
+        store = XhanggeTraceStore(temp_path / "trace-live.db")
+        rid = db.create_session()
+        db.add_message(rid, "user", "用一句话介绍你自己")
+        worker = XhanggeAgentRuntimeWorker(
+            db, rid, db.get_messages(rid), dict(settings, agent_work_dir=str(temp_path)),
+            tier="low", trace_store=store, embedder=False, memory_context=message)
+        finished, errors = [], []
+        worker.stream_finished.connect(finished.append)
+        worker.stream_error.connect(errors.append)
+        worker.run()
+        store.close()
+        assert not errors and finished, errors
+        return "real bge-m3 memory retrieval + real qwen2.5 runtime turn"
+
     try:
         check("PDF/DOCX parsing", document_formats)
         check("Chroma persistent operations", chroma_storage)
         check("dynamic model/search providers", model_clients)
         check("Agent HITL and sandbox", agent_approval)
         check("agent context + real RAG", agent_context_and_rag)
+        check("memory system", memory_system)
+        check("agent runtime (router/workflow/trace)", agent_runtime_flow)
+        check("max-tier safety (lease/git worktree)", safety_mechanisms)
         check("learning document workflows", skills)
         check("snowcoding teaching mode", snowcoding)
         check("GUI rendering and lifecycle", gui)
         if with_ollama:
             check("live local model and RAG", live_models)
+            check("live memory + agent runtime", live_runtime_and_memory)
     finally:
         db.close()

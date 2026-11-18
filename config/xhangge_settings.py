@@ -159,6 +159,38 @@ XHANGGE_TOOL_RESULT_BUDGET = 4000
 # 全量压缩连续失败多少次后熔断，停止再试
 XHANGGE_COMPACTION_CIRCUIT_BREAKER = 3
 
+# ============================================================
+# 上下文窗口（上下文用量显示的分母）
+# ============================================================
+XHANGGE_NUM_CTX = 32768                 # 本地 Ollama 显式设置的上下文长度
+XHANGGE_ONLINE_CONTEXT_WINDOW = 65536   # 在线 API 默认按 64k 估算（可在高级页改）
+XHANGGE_CONTEXT_TRIGGER_RATIO = 0.75    # 达到 75% 自动触发压缩 + 长期记忆化
+
+# ============================================================
+# 记忆系统（短期 / 长期 / 知识图谱 / 实体 / 整理）；数据文件路径见下方"数据目录"一节
+# ============================================================
+XHANGGE_MEMORY_SAVE_EVERY_TURNS = 6       # 每隔多少轮自动保存一次长期记忆
+XHANGGE_MEMORY_RECENT_TURNS = 6           # 记忆开启时原文保留最近几轮
+XHANGGE_MEMORY_TOP_K = 6                  # 每次注入的长期记忆条数上限
+XHANGGE_ENTITY_CONFIRM_COUNT = 2          # 实体属性出现几次才算"已确认"
+XHANGGE_KEYCHAIN_SERVICE = "com.xhangge.snowcat.entity-memory"  # 实体加密密钥的钥匙串条目
+XHANGGE_MEMORY_DEFAULTS = {
+    "enabled": True,              # 总开关：关闭后完全不写、不读任何记忆
+    "deep_consolidation": "daily",  # 深度整理周期：daily / weekly
+    "redact_online": True,        # 用在线模型时对实体信息脱敏
+}
+
+# ============================================================
+# Agent 运行时（档位 / 路由 / 规划 / 反思 / 多 agent）
+# ============================================================
+XHANGGE_AGENT_TIERS = ("low", "high", "max")
+XHANGGE_COLLAB_MODES = ("auto", "linear", "parallel", "dynamic")
+XHANGGE_PLAN_MAX_STEPS = 8          # 一份计划最多几步
+XHANGGE_REPLAN_LIMIT = 3            # 动态重规划次数上限
+XHANGGE_PARALLEL_LIMIT = 3          # DAG 并发步数上限
+XHANGGE_REFLECTION_RETRIES = 2      # max 档评估不通过的重试次数
+XHANGGE_STEP_RETRY_LIMIT = 3        # 单步重试上限（逐级升级策略）
+
 
 # ============================================================
 # Agent 相关配置
@@ -211,6 +243,12 @@ XHANGGE_CHROMA_DIR = XHANGGE_DATA_DIR / "xhangge_chroma"
 XHANGGE_KB_FILES_DIR = XHANGGE_DATA_DIR / "xhangge_kb_files"
 # 用户上传的头像（存成圆形裁剪好的 PNG，聊天气泡直接拿来用）
 XHANGGE_USER_AVATAR = XHANGGE_DATA_DIR / "xhangge_user_avatar.png"
+# 记忆系统 / Agent 运行时的数据文件（彼此独立，互不干扰）
+XHANGGE_MEMORY_DB = XHANGGE_DATA_DIR / "memory.db"              # 短期记忆、图谱、归档、整理状态
+XHANGGE_MEMORY_CHROMA_DIR = XHANGGE_DATA_DIR / "memory_chroma"  # 长期记忆向量库（与知识库分开）
+XHANGGE_ENTITY_DB = XHANGGE_DATA_DIR / "entity_memory.db"       # 跨会话实体记忆（加密）
+XHANGGE_TRACE_DB = XHANGGE_DATA_DIR / "agent_trace.db"          # Agent 执行轨迹 / 思维链
+XHANGGE_SAFETY_DB = XHANGGE_DATA_DIR / "agent_safety.db"        # 租约、检查点、幂等日志
 
 # ============================================================
 # 猫娘立绘素材（雪花喵的拟人形象）
@@ -268,6 +306,12 @@ def load_xhangge_settings():
         # ---- Agent 上下文管理开关（五状态栏 + 五层压缩，各自独立）----
         "agent_status": dict(XHANGGE_AGENT_STATUS_DEFAULTS),
         "agent_compaction": dict(XHANGGE_AGENT_COMPACTION_DEFAULTS),
+        # ---- 记忆系统 ----
+        "memory": dict(XHANGGE_MEMORY_DEFAULTS),
+        # ---- Agent 运行时：档位上限 + 协作模式（auto 由路由决定）----
+        "agent_tier": "low",
+        "agent_collab_mode": "auto",
+        "online_context_window": XHANGGE_ONLINE_CONTEXT_WINDOW,
     }
     try:
         if SETTINGS_PATH.exists():
@@ -280,6 +324,7 @@ def load_xhangge_settings():
             for key, defaults in (
                 ("agent_status", XHANGGE_AGENT_STATUS_DEFAULTS),
                 ("agent_compaction", XHANGGE_AGENT_COMPACTION_DEFAULTS),
+                ("memory", XHANGGE_MEMORY_DEFAULTS),
             ):
                 merged = dict(defaults)
                 if isinstance(saved.get(key), dict):

@@ -14,6 +14,10 @@ datas = [(str(root / "assets"), "assets"), (str(root / "LICENSE"), ".")]
 # snowcoding 的技术栈脚手架是 .md 数据文件，必须随包带上（否则 app 里加载不到）。
 datas += [(str(root / "snowcoding" / "skills"), "snowcoding/skills")]
 hiddenimports = []
+# 本项目自己的包里有按名字动态导入的模块（agent_runtime 用 importlib 加载规划/编排/安全），
+# 静态分析看不到，全部显式收进来。
+for package in ("agent_runtime", "agent_safety", "memory", "agent_context", "snowcoding"):
+    hiddenimports += collect_submodules(package)
 
 # These packages load providers, storage implementations and tokenizers by name.
 # Keep their resources/metadata instead of relying solely on static import analysis.

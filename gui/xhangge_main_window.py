@@ -12,7 +12,7 @@ xhangge_main_window —— 主窗口（整个软件的"总调度中心"）
 粉色圆角可爱风；最小化/最大化/关闭这些按钮就由我们自己画。
 """
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -45,10 +45,12 @@ from gui.xhangge_sidebar import XhanggeSidebar
 from gui.xhangge_themes import XHANGGE_THEMES
 from models.xhangge_db import XhanggeDatabase
 from services.xhangge_agent_service import XhanggeAgentWorker
+from services.xhangge_background import xhangge_get_scheduler
 from services.xhangge_chat_service import XhanggeChatWorker
 from services.xhangge_kb_service import xhangge_retrieve
 from services.xhangge_llm_router import (
     xhangge_get_backend_label,
+    xhangge_get_context_window,
     xhangge_get_llm,
     xhangge_reload_llm,
 )
@@ -58,6 +60,7 @@ from services.xhangge_skill_service import (
     xhangge_detect_skill,
 )
 from snowcoding.agents.xhangge_coding_agent import XhanggeSnowcodingWorker
+from agent_runtime.worker import XhanggeAgentRuntimeWorker
 
 
 def xhangge_time_stamp():
@@ -185,6 +188,10 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         # 上次导出 .md 时选的文件夹（这次导出默认从那里开始）。
         # 只存在内存里，重启软件回到用户主目录。
         self._last_export_dir = ""
+        # 执行轨迹存储（懒创建）、当前回答的轨迹卡片、后台任务面板
+        self._trace_store = None
+        self._active_trace_card = None
+        self._task_panel = None
 
         # ---- 窗口基本设置 ----
         # 任务栏/系统标题显示 snowcat（软件内部界面仍用 APP_NAME 中文品牌名）
@@ -217,10 +224,19 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         else:
             self.current_session_id = self.db.create_session()
         # 把该会话的历史聊天记录显示出来
-        self.chat_area.load_history(
-            self.db.get_messages(self.current_session_id)
-        )
+        self._xhangge_load_session_view(self.current_session_id)
         self._refresh_sessions()
+
+        # ---- 记忆整理 / 复习提醒的定时检查 ----
+        # 深度整理：启动时补跑错过的一次，之后每小时看一眼是否到期
+        self._consolidation_timer = QTimer(self)
+        self._consolidation_timer.timeout.connect(self._xhangge_run_consolidation)
+        self._consolidation_timer.start(60 * 60 * 1000)
+        QTimer.singleShot(5000, self._xhangge_run_consolidation)
+        # 复习提醒：每分钟检查一次到期的提醒
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.timeout.connect(self._xhangge_check_reminders)
+        self._reminder_timer.start(60 * 1000)
 
     # ============================================================
     # 界面组装
@@ -290,6 +306,11 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.export_requested.connect(self._on_export_requested)
         # Chat / Agent 模式切换（工具条上的胶囊按钮）
         self.chat_area.mode_switched.connect(self._on_mode_switched)
+        self.chat_area.memory_toggled.connect(self._on_memory_toggled)
+        self.chat_area.tier_changed.connect(self._on_tier_changed)
+        self.chat_area.collab_changed.connect(self._on_collab_changed)
+        self.chat_area.tasks_requested.connect(self._xhangge_open_task_panel)
+        self.chat_area.trace_viewer_requested.connect(self._xhangge_open_trace_viewer)
 
     # ============================================================
     # 窗口控制（标题栏按钮的动作用）
@@ -423,12 +444,25 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
             rag_section = build_rag_context_section(chunks)
             if rag_section:
                 system_prompt += rag_section
+        else:
+            rag_section = ""
+
+        # ---- 3.6 记忆：开关开启时判断要不要检索，命中就作为"紧邻本轮问题的一条消息" ----
+        memory_text = self._xhangge_memory_message(state, text)
+        history = self._xhangge_history_for_model(state)
 
         api_messages = [{"role": "system", "content": system_prompt}]
-        for msg in self.db.get_messages(self.current_session_id):
+        for msg in history[:-1]:
+            api_messages.append({"role": msg["role"], "content": msg["content"]})
+        if memory_text:
+            api_messages.append({"role": "system", "content": memory_text})
+        if history:
             api_messages.append(
-                {"role": msg["role"], "content": msg["content"]}
+                {"role": history[-1]["role"], "content": history[-1]["content"]}
             )
+        self._xhangge_update_context_usage(
+            system_prompt, history, memory_text, rag_section or ""
+        )
         self._start_chat_worker(api_messages)
 
     # ============================================================
@@ -446,25 +480,44 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.begin_assistant_message(
             hint="*雪花喵出动喵... 🤖🐾*"
         )
+        self._xhangge_start_runtime("general")
+
+    def _xhangge_start_runtime(self, domain, project_dir=None, course=None):
+        """用 agent 运行时跑一次任务（Agent 与 snowcoding 共用）。
+
+        档位上限取会话设置，协作模式取全局设置；记忆开关开启时把记忆作为紧邻本轮
+        问题的上下文交给运行时；轨迹卡片挂在回答气泡下面实时刷新。
+        """
         self._enter_streaming_ui_state()
-        # Agent 运行期间让「Agent 喵」按钮保持可点，用户再点一下就能停止任务
-        # （set_streaming 默认会把按钮灰掉，这里单独放回来）
+        # 运行期间让模式按钮保持可点，用户再点一下就能停止任务
         self.chat_area.set_mode_btn_enabled(True)
 
-        # Agent 的上下文 = 本会话全部历史（含刚存的这条消息），
-        # 系统提示词（人设+任务书+经验笔记）由 worker 自己组装
+        state = self.db.xhangge_get_session_state(self.current_session_id)
         history = self.db.get_messages(self.current_session_id)
-        self._worker = XhanggeAgentWorker(
-            self.db, self.current_session_id, history,
-            self.xhangge_all_settings,
+        question = history[-1]["content"] if history else ""
+        memory_text = self._xhangge_memory_message(state, question)
+        self._xhangge_update_context_usage("", history, memory_text, "")
+
+        self._worker = XhanggeAgentRuntimeWorker(
+            self.db, self.current_session_id, history, self.xhangge_all_settings,
+            domain=domain,
+            tier=state.agent_tier,
+            collab_mode=self.xhangge_all_settings.get("agent_collab_mode", "auto"),
+            project_dir=project_dir,
+            course=course,
+            memory_context=memory_text,
+            trace_store=self._xhangge_trace_store(),
         )
-        # 前三个信号和普通聊天同名同义，处理函数直接复用
         self._worker.chunk_received.connect(self._on_chunk)
         self._worker.stream_finished.connect(self._on_stream_finished)
         self._worker.stream_error.connect(self._on_stream_error)
-        # Agent 特有的两个：步骤汇报 + 人工确认请求
         self._worker.step_received.connect(self._on_agent_step)
         self._worker.hitl_requested.connect(self._on_hitl_requested)
+        self._worker.course_updated.connect(self._on_course_updated)
+        self._worker.run_info.connect(self._on_run_info)
+        self._worker.trace_event.connect(self._on_trace_event)
+        self._worker.plan_updated.connect(self._on_plan_updated)
+        self._xhangge_attach_trace_card()
         self._xhangge_track_worker(self._worker)
         self._worker.start()
 
@@ -479,23 +532,7 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
 
         self.chat_area.begin_agent_steps()
         self.chat_area.begin_assistant_message(hint="*雪花喵备课中喵... 💻🐾*")
-        self._enter_streaming_ui_state()
-        # 运行期间让 snowcoding 按钮可点，用户再点一下即可停止
-        self.chat_area.set_mode_btn_enabled(True)
-
-        history = self.db.get_messages(self.current_session_id)
-        self._worker = XhanggeSnowcodingWorker(
-            self.db, self.current_session_id, history,
-            self.xhangge_all_settings, course, project_dir,
-        )
-        self._worker.chunk_received.connect(self._on_chunk)
-        self._worker.stream_finished.connect(self._on_stream_finished)
-        self._worker.stream_error.connect(self._on_stream_error)
-        self._worker.step_received.connect(self._on_agent_step)
-        self._worker.hitl_requested.connect(self._on_hitl_requested)
-        self._worker.course_updated.connect(self._on_course_updated)
-        self._xhangge_track_worker(self._worker)
-        self._worker.start()
+        self._xhangge_start_runtime("coding", project_dir=project_dir, course=course)
 
     def _on_course_updated(self):
         """snowcoding 大纲/章节进度变化：刷新会话列表（标题可能变）等。"""
@@ -611,6 +648,8 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.set_streaming(True)
         # 生成期间禁止切换/新建/删除会话，防止状态混乱
         self.sidebar.set_controls_enabled(False)
+        # 前台忙：后台记忆/整理任务先排队，等回答结束再跑（不和前台抢模型）
+        xhangge_get_scheduler().set_foreground_busy(True)
 
     def _start_chat_worker(self, api_messages):
         """启动后台线程去请求模型（界面不卡）。
@@ -707,12 +746,20 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         # Agent 跑完要把步骤卡片收尾（聊天模式没开过卡片，收尾是无害的）
         if isinstance(self._worker, XhanggeAgentWorker):
             self.chat_area.finish_agent_steps(ok=True)
+        run_id = getattr(self._worker, "run_id", None)
         self._worker = None
+        self._active_trace_card = None
+        message_id = None
+        # 在线模型 + 脱敏：把回答里的占位符还原成真实值（只在本地显示与保存）
+        restored = self._xhangge_restore_redaction(full_text)
+        if restored != full_text:
+            full_text = restored
+            self.chat_area.replace_active_text(full_text)
         # 把完整回答（含停止前的部分）存进数据库
         if full_text.strip():
             # 正在跑学习技能 → 存的时候打上 is_skill 标记，
             # 以后生成新资料时会被 exclude_skill 筛出去
-            self.db.add_message(
+            message_id = self.db.add_message(
                 self.current_session_id, "assistant", full_text,
                 is_skill=self._active_skill is not None,
             )
@@ -731,6 +778,15 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.finish_assistant_message(exportable=was_skill)
         self.chat_area.set_streaming(False)
         self.sidebar.set_controls_enabled(True)
+        # 轨迹关联到这条回答（重启后也能在气泡下看到），并后台写记忆
+        if message_id is not None:
+            self.chat_area.bind_last_answer_to_message(message_id)
+            if run_id:
+                try:
+                    self._xhangge_trace_store().link_message(run_id, message_id)
+                except Exception:
+                    pass
+        self._xhangge_after_turn()
         # 刷新会话列表（第一个问题会更新会话标题）
         self._refresh_sessions()
 
@@ -740,10 +796,12 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         if isinstance(self._worker, XhanggeAgentWorker):
             self.chat_area.finish_agent_steps(ok=False)
         self._worker = None
+        self._active_trace_card = None
         self._active_skill = None
         self.chat_area.set_error(message)
         self.chat_area.set_streaming(False)
         self.sidebar.set_controls_enabled(True)
+        xhangge_get_scheduler().set_foreground_busy(False)
 
     def _on_stop_requested(self):
         """用户点了"停止喵" → 通知后台线程停止生成。"""
@@ -820,10 +878,15 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         """新建会话：建库记录、清空聊天区、刷新列表。"""
         if self._worker is not None:
             return
+        if self.current_session_id is not None:
+            self._xhangge_flush_memory(self.current_session_id)
         self.current_session_id = self.db.create_session()
         self.chat_area.clear_chat()
         # 新会话从聊天模式开始（模式是每个会话各自的设置）
         self.chat_area.set_mode("chat")
+        self.chat_area.set_memory_enabled(False)
+        self.chat_area.set_tier("low")
+        self.chat_area.set_context_usage(None)
         self._refresh_sessions()
 
     def _select_session(self, session_id):
@@ -832,12 +895,11 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
             return
         if session_id == self.current_session_id:
             return  # 点的就是当前会话，不用动
+        # 离开旧会话前把它的长期记忆落盘（保存点之一）
+        if self.current_session_id is not None:
+            self._xhangge_flush_memory(self.current_session_id)
         self.current_session_id = session_id
-        self.chat_area.load_history(self.db.get_messages(session_id))
-        # 恢复这个会话上次的 Chat/Agent 模式（每个会话各自记住自己的模式）
-        self.chat_area.set_mode(
-            self.db.xhangge_get_session_state(session_id).chat_mode
-        )
+        self._xhangge_load_session_view(session_id)
 
     def _rename_session(self, session_id):
         """重命名会话（右键菜单触发）：弹窗输入新名字。"""
@@ -862,6 +924,17 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         if not confirmed:
             return
         self.db.delete_session(session_id)
+        # 连带清掉这个会话的记忆（长期记忆集合、短期记忆、图谱）与执行轨迹
+        try:
+            from memory.service import xhangge_get_memory_service
+
+            xhangge_get_memory_service().on_session_deleted(session_id)
+        except Exception:
+            pass
+        try:
+            self._xhangge_trace_store().delete_session(session_id)
+        except Exception:
+            pass
         # 如果删的是当前会话 → 切到最新的会话；一个不剩就新建
         if session_id == self.current_session_id:
             sessions = self.db.list_sessions()
@@ -1002,11 +1075,251 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
     # ============================================================
     def closeEvent(self, event):
         """关闭窗口时先让所有后台线程自然结束，再关闭 SQLite。"""
+        if not getattr(self, "_xhangge_closing", False) and self.current_session_id is not None:
+            # 关窗前把当前会话的记忆落盘（保存点之一），再等后台任务收尾
+            self._xhangge_flush_memory(self.current_session_id)
         self._xhangge_closing = True
         if self._xhangge_wait_before_close(self.close, include_children=True):
             event.ignore()
             return
         if not getattr(self, "_xhangge_db_closed", False):
+            # 后台任务会用数据库：先让调度器在时限内收尾，再关库。
+            # 先把窗口藏起来，收尾期间不会让人以为界面卡死了。
+            self.hide()
+            QApplication.processEvents()
+            xhangge_get_scheduler().shutdown(wait=True, timeout=20)
+            if self._trace_store is not None:
+                try:
+                    self._trace_store.close()
+                except Exception:
+                    pass
             self.db.close()
             self._xhangge_db_closed = True
         super().closeEvent(event)
+
+    # ============================================================
+    # 记忆 / 上下文用量 / 执行轨迹 / 后台任务（新功能接入）
+    # ============================================================
+    def _xhangge_memory_service(self):
+        try:
+            from memory.service import xhangge_get_memory_service
+
+            return xhangge_get_memory_service()
+        except Exception:
+            return None
+
+    def _xhangge_load_session_view(self, session_id):
+        """显示会话历史并恢复它的模式、记忆开关、档位与历史轨迹卡片。"""
+        messages = self.db.get_messages(session_id)
+        self.chat_area.load_history(messages)
+        state = self.db.xhangge_get_session_state(session_id)
+        self.chat_area.set_mode(state.chat_mode)
+        self.chat_area.set_memory_enabled(state.memory_enabled)
+        self.chat_area.set_tier(state.agent_tier)
+        self.chat_area.set_collab_mode(
+            self.xhangge_all_settings.get("agent_collab_mode", "auto"))
+        self.chat_area.set_context_usage(None)
+        try:
+            from gui.xhangge_trace_viewer import XhanggeTraceCard
+
+            store = self._xhangge_trace_store()
+            for msg in messages:
+                if msg.get("role") != "assistant" or msg.get("id") is None:
+                    continue
+                run = store.run_for_message(msg["id"])
+                if not run:
+                    continue
+                card = XhanggeTraceCard()
+                card.load_from_store(store, run["run_id"])
+                card.open_viewer.connect(self._xhangge_open_trace_viewer)
+                self.chat_area.attach_to_message(msg["id"], card)
+        except Exception:
+            pass
+
+    def _xhangge_memory_message(self, state, question):
+        """记忆开关开启时：判断是否需要检索，需要就返回记忆文本，否则 None。"""
+        if not state.memory_enabled:
+            return None
+        svc = self._xhangge_memory_service()
+        if svc is None or not svc.enabled(self.xhangge_all_settings):
+            return None
+        try:
+            return svc.build_memory_message(
+                self.db, self.current_session_id, question, self.xhangge_all_settings)
+        except Exception:
+            return None
+
+    def _xhangge_history_for_model(self, state):
+        """发给模型的历史：有归档摘要时用"摘要 + 近期原文"（上下文压缩），否则全部原文。"""
+        history = self.db.get_messages(self.current_session_id)
+        svc = self._xhangge_memory_service()
+        if svc is None or not svc.enabled(self.xhangge_all_settings):
+            return history
+        try:
+            prepared = svc.prepare_history(self.db, self.current_session_id, history)
+            return prepared or history
+        except Exception:
+            return history
+
+    def _xhangge_update_context_usage(self, system_prompt, history, memory_text, rag_text):
+        """估算本轮上下文用量并刷新显示；达到 75% 自动触发压缩与长期记忆化。"""
+        svc = self._xhangge_memory_service()
+        if svc is None:
+            return
+        try:
+            window = xhangge_get_context_window(self.db)
+            if self.db.xhangge_get_active_model_config() is not None:
+                window = int(self.xhangge_all_settings.get("online_context_window", window))
+            usage = svc.context_usage(
+                self.db, self.current_session_id, system_prompt=system_prompt,
+                messages=history, memory_text=memory_text or "", rag_text=rag_text or "",
+                window=window,
+            )
+            self.chat_area.set_context_usage(usage)
+            svc.maybe_trigger_threshold(
+                self.db, self.current_session_id, usage, self.xhangge_all_settings)
+        except Exception:
+            pass
+
+    def _xhangge_restore_redaction(self, text):
+        """本轮若对在线模型脱敏过，把回答里的占位符还原。"""
+        svc = self._xhangge_memory_service()
+        if svc is None or not text or self.current_session_id is None:
+            return text
+        try:
+            mapping = svc.last_redaction(self.current_session_id)
+            return svc.entities.restore(text, mapping) if mapping else text
+        except Exception:
+            return text
+
+    def _xhangge_after_turn(self):
+        """一轮结束：前台空闲，后台写短期/长期/实体记忆（开关关闭时也写）。"""
+        xhangge_get_scheduler().set_foreground_busy(False)
+        svc = self._xhangge_memory_service()
+        if svc is None or self.current_session_id is None:
+            return
+        try:
+            svc.on_turn_finished(self.db, self.current_session_id, self.xhangge_all_settings)
+        except Exception:
+            pass
+
+    def _xhangge_flush_memory(self, session_id):
+        svc = self._xhangge_memory_service()
+        if svc is None:
+            return
+        try:
+            svc.flush_session(self.db, session_id, self.xhangge_all_settings)
+        except Exception:
+            pass
+
+    def _xhangge_run_consolidation(self):
+        """到期就提交一次深度记忆整理（后台执行，应用没开时错过的会补跑）。"""
+        svc = self._xhangge_memory_service()
+        if svc is None:
+            return
+        try:
+            svc.run_scheduled_consolidation(self.db, self.xhangge_all_settings)
+        except Exception:
+            pass
+
+    def _xhangge_check_reminders(self):
+        """复习提醒到期：弹个可爱的提醒，提醒过就标记完成。"""
+        if self._worker is not None:
+            return  # 生成中不打扰，下一分钟再看
+        try:
+            from agent_runtime.reminders import (
+                xhangge_due_reminders,
+                xhangge_mark_reminder_done,
+            )
+
+            due = xhangge_due_reminders()
+        except Exception:
+            return
+        for item in due[:3]:
+            from gui.xhangge_dialogs import show_ok_dialog
+
+            show_ok_dialog(self, "该复习啦喵 ⏰", str(item.get("title", "复习时间到喵")))
+            try:
+                xhangge_mark_reminder_done(item["id"])
+            except Exception:
+                pass
+
+    def _on_memory_toggled(self, enabled):
+        if self.current_session_id is not None:
+            self.db.xhangge_set_session_memory_enabled(self.current_session_id, enabled)
+
+    def _on_tier_changed(self, tier):
+        if self.current_session_id is not None:
+            self.db.xhangge_set_session_agent_tier(self.current_session_id, tier)
+        if tier in ("high", "max") and self.db.xhangge_get_active_model_config() is None:
+            show_warning_dialog(
+                self, "建议配在线模型喵",
+                "high / max 档要做路由、规划和自我评估，本地 7B 模型容易接不住喵。\n"
+                "建议在「⚙️ 设置 → 🧠 模型喵」配一个在线 API；没配时会尽量降级执行。",
+            )
+
+    def _on_collab_changed(self, mode):
+        self.xhangge_all_settings["agent_collab_mode"] = mode
+        xhangge_config.save_xhangge_settings(self.xhangge_all_settings)
+
+    def _xhangge_trace_store(self):
+        if self._trace_store is None:
+            from agent_runtime.trace import XhanggeTraceStore
+
+            self._trace_store = XhanggeTraceStore()
+        return self._trace_store
+
+    def _xhangge_attach_trace_card(self):
+        """在当前回答气泡下面挂一张实时刷新的轨迹卡片。"""
+        self._active_trace_card = None
+        try:
+            from gui.xhangge_trace_viewer import XhanggeTraceCard
+
+            card = XhanggeTraceCard()
+            card.open_viewer.connect(self._xhangge_open_trace_viewer)
+            if self.chat_area.attach_to_current_answer(card):
+                self._active_trace_card = card
+        except Exception:
+            self._active_trace_card = None
+
+    def _on_run_info(self, info):
+        if self._active_trace_card is not None:
+            try:
+                self._active_trace_card.set_run_info(info)
+            except Exception:
+                pass
+
+    def _on_trace_event(self, event):
+        if self._active_trace_card is not None:
+            try:
+                self._active_trace_card.add_event(event)
+            except Exception:
+                pass
+
+    def _on_plan_updated(self, plan):
+        if self._task_panel is not None:
+            try:
+                self._task_panel.update_plan(plan)
+            except Exception:
+                pass
+
+    def _xhangge_open_task_panel(self):
+        try:
+            from gui.xhangge_task_panel import XhanggeTaskPanel
+        except Exception:
+            return
+        if self._task_panel is None:
+            self._task_panel = XhanggeTaskPanel(self)
+        self._task_panel.show()
+        self._task_panel.raise_()
+
+    def _xhangge_open_trace_viewer(self, run_id=""):
+        try:
+            from gui.xhangge_trace_viewer import XhanggeTraceViewerDialog
+        except Exception:
+            return
+        dialog = XhanggeTraceViewerDialog(
+            self, self._xhangge_trace_store(),
+            session_id=self.current_session_id, run_id=run_id or None,
+        )
+        dialog.exec()

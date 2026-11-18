@@ -30,6 +30,7 @@ xhangge_settings_page —— ⚙️ 设置窗口
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -60,6 +61,7 @@ from gui.xhangge_avatars import (
 )
 from gui.xhangge_cute_progress import XhanggeCuteProgress
 from gui.xhangge_dialogs import show_confirm_dialog, show_ok_dialog, show_warning_dialog
+from gui.xhangge_memory_page import XhanggeMemoryDialog
 from gui.xhangge_resize import XhanggeResizeHelper
 from gui.xhangge_themes import THEME_LABELS
 from services.xhangge_ollama_deploy import (
@@ -285,6 +287,7 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
             ("🤖 Agent 喵", True),
             ("🔍 搜索喵", True),
             ("🧩 高级喵", True),
+            ("🧠 记忆喵", True),
             ("🎨 外观喵", True),
             ("👤 我的信息喵", True),
             ("ℹ️ 关于喵", True),
@@ -317,9 +320,10 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         self.pages.addWidget(self._wrap_scroll(self._build_agent_page()))       # 第 1 页
         self.pages.addWidget(self._wrap_scroll(self._build_search_page()))      # 第 2 页
         self.pages.addWidget(self._wrap_scroll(self._build_advanced_page()))    # 第 3 页：高级
-        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 4 页：外观
-        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 5 页：我的信息
-        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 6 页
+        self.pages.addWidget(self._wrap_scroll(self._build_memory_page()))      # 第 4 页：记忆
+        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 5 页：外观
+        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 6 页：我的信息
+        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 7 页
         return self.pages
 
     @staticmethod
@@ -689,6 +693,89 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         show_ok_dialog(self, "保存好啦喵", "高级设置已经记下来了喵，下次 Agent/检索就按这个来～")
 
     # ========================================================
+    # 第 4 页：🧠 记忆（总开关 / 整理周期 / 隐私 / 上下文窗口）
+    # ========================================================
+    def _build_memory_page(self):
+        """记忆页：控制记忆系统是否工作、多久深度整理一次、在线模型时的隐私保护。"""
+        page, layout = self._page_shell()
+        layout.addWidget(_xhangge_title("🧠 记忆设置喵"))
+        layout.addWidget(_xhangge_hint(
+            "雪花喵会把聊过的事整理成短期记忆、长期记忆和你的个人信息（实体记忆）。"
+            "聊天栏上的「🧠 记忆喵」只管回答前要不要翻记忆；这里管整个记忆系统喵。"
+        ))
+
+        card1, c1 = _xhangge_card("记忆总开关喵")
+        self.memory_enabled_check = QCheckBox("启用记忆系统")
+        self.memory_enabled_check.setCursor(xhangge_hand_cursor())
+        c1.addWidget(self.memory_enabled_check)
+        c1.addWidget(_xhangge_hint(
+            "关闭后完全不写、不读任何记忆。开着时，即使聊天栏的「🧠 记忆喵」关着，"
+            "雪花喵也会在后台悄悄记下对话，只是回答时不去翻喵。"
+        ))
+        layout.addWidget(card1)
+
+        card2, c2 = _xhangge_card("深度整理喵")
+        self.memory_daily_radio = QRadioButton("每天整理一次")
+        self.memory_weekly_radio = QRadioButton("每周整理一次")
+        self._memory_cycle_group = QButtonGroup(page)
+        for radio in (self.memory_daily_radio, self.memory_weekly_radio):
+            radio.setCursor(xhangge_hand_cursor())
+            self._memory_cycle_group.addButton(radio)
+            c2.addWidget(radio)
+        c2.addWidget(_xhangge_hint(
+            "每次任务结束都会做轻量去重；深度整理会把攒下的经历提炼成通用知识和固定流程。"
+            "软件没开着时错过的整理，下次打开会补上喵。"
+        ))
+        layout.addWidget(card2)
+
+        card3, c3 = _xhangge_card("隐私与上下文喵")
+        self.memory_redact_check = QCheckBox("使用在线模型时，把个人信息换成占位符再发送")
+        self.memory_redact_check.setCursor(xhangge_hand_cursor())
+        c3.addWidget(self.memory_redact_check)
+        self.online_ctx_spin = QSpinBox()
+        self.online_ctx_spin.setRange(8000, 2000000)
+        self.online_ctx_spin.setSingleStep(8192)
+        self.online_ctx_spin.setSuffix(" token")
+        self.online_ctx_spin.setFixedWidth(160)
+        c3.addLayout(_xhangge_row(
+            _xhangge_text("在线模型上下文窗口："), self.online_ctx_spin, None
+        ))
+        c3.addWidget(_xhangge_hint(
+            "上下文用量按这个窗口计算；到 75% 时雪花喵会在后台压缩上下文、整理长期记忆喵。"
+            "本地模型固定按 " + str(xhangge_config.XHANGGE_NUM_CTX) + " token 计算。"
+        ))
+        layout.addWidget(card3)
+
+        manage_btn = _xhangge_btn("🗂 管理记忆喵", "SettingsGhostBtn")
+        manage_btn.clicked.connect(self._on_manage_memory_clicked)
+        save_btn = _xhangge_btn("💾 保存记忆设置喵")
+        save_btn.clicked.connect(self._on_save_memory_clicked)
+        layout.addLayout(_xhangge_row(save_btn, manage_btn, None))
+        layout.addStretch(1)
+        return page
+
+    def _on_save_memory_clicked(self):
+        """保存记忆页：写回设置并落盘。"""
+        memory = dict(self.xhangge_settings.get("memory") or {})
+        memory["enabled"] = self.memory_enabled_check.isChecked()
+        memory["deep_consolidation"] = (
+            "weekly" if self.memory_weekly_radio.isChecked() else "daily")
+        memory["redact_online"] = self.memory_redact_check.isChecked()
+        self.xhangge_settings["memory"] = memory
+        self.xhangge_settings["online_context_window"] = self.online_ctx_spin.value()
+        self._emit_settings()
+        show_ok_dialog(self, "保存好啦喵", "记忆设置已经记下来了喵～")
+
+    def _on_manage_memory_clicked(self):
+        """打开记忆管理窗口（短期记忆 + 实体记忆）。"""
+        session_id = getattr(self.parent(), "current_session_id", None)
+        try:
+            dialog = XhanggeMemoryDialog(self, self.db, session_id)
+            dialog.exec()
+        except Exception as error:
+            show_warning_dialog(self, "打不开记忆管理喵", f"（{type(error).__name__}）{error}")
+
+    # ========================================================
     # 第 4 页：🎨 外观（主题切换，从侧边栏搬过来的）
     # ========================================================
     def _build_appearance_page(self):
@@ -985,6 +1072,22 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         self.rerank_key_edit.setText(self.xhangge_settings.get("rerank_api_key", ""))
         self.rerank_model_edit.setText(self.xhangge_settings.get(
             "rerank_model", xhangge_config.XHANGGE_RERANK_DEFAULTS["model"]))
+
+        # ---- 记忆页：总开关 / 深度整理周期 / 在线脱敏 / 在线上下文窗口 ----
+        memory = dict(xhangge_config.XHANGGE_MEMORY_DEFAULTS)
+        if isinstance(self.xhangge_settings.get("memory"), dict):
+            memory.update(self.xhangge_settings["memory"])
+        self.memory_enabled_check.setChecked(bool(memory.get("enabled", True)))
+        weekly = memory.get("deep_consolidation") == "weekly"
+        self.memory_weekly_radio.setChecked(weekly)
+        self.memory_daily_radio.setChecked(not weekly)
+        self.memory_redact_check.setChecked(bool(memory.get("redact_online", True)))
+        try:
+            window = int(self.xhangge_settings.get(
+                "online_context_window", xhangge_config.XHANGGE_ONLINE_CONTEXT_WINDOW))
+        except (TypeError, ValueError):
+            window = xhangge_config.XHANGGE_ONLINE_CONTEXT_WINDOW
+        self.online_ctx_spin.setValue(window)
 
         # ---- 外观页：选中当前正在用的主题 ----
         current_theme = self.xhangge_settings.get("theme", "pink")

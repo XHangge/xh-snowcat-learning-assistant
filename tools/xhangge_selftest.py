@@ -73,6 +73,8 @@ def run_selftest(with_ollama=False, screenshot_dir=None) -> dict:
                 "XHANGGE_DATA_DIR", "DB_PATH", "SETTINGS_PATH",
                 "XHANGGE_CHROMA_DIR", "XHANGGE_KB_FILES_DIR",
                 "XHANGGE_USER_AVATAR", "XHANGGE_LOCAL_MODEL_DIR",
+                "XHANGGE_MEMORY_DB", "XHANGGE_MEMORY_CHROMA_DIR", "XHANGGE_ENTITY_DB",
+                "XHANGGE_TRACE_DB", "XHANGGE_SAFETY_DB",
             )
         }
         settings.XHANGGE_DATA_DIR = temp_path
@@ -82,6 +84,20 @@ def run_selftest(with_ollama=False, screenshot_dir=None) -> dict:
         settings.XHANGGE_KB_FILES_DIR = temp_path / "kb-files"
         settings.XHANGGE_USER_AVATAR = temp_path / "avatar.png"
         settings.XHANGGE_LOCAL_MODEL_DIR = temp_path / "local-model"
+        settings.XHANGGE_MEMORY_DB = temp_path / "memory.db"
+        settings.XHANGGE_MEMORY_CHROMA_DIR = temp_path / "memory-chroma"
+        settings.XHANGGE_ENTITY_DB = temp_path / "entity.db"
+        settings.XHANGGE_TRACE_DB = temp_path / "trace.db"
+        settings.XHANGGE_SAFETY_DB = temp_path / "safety.db"
+        # 记忆单例：用临时路径 + 临时密钥，自检绝不触碰真实钥匙串与用户记忆
+        try:
+            from cryptography.fernet import Fernet
+            import memory.service as memory_service
+
+            memory_service._xhangge_memory_service = memory_service.XhanggeMemoryService(
+                entity_key=Fernet.generate_key())
+        except Exception:
+            pass
         try:
             def db_check():
                 from models.xhangge_db import XhanggeDatabase

@@ -79,6 +79,8 @@ class XhanggeSessionState:
     - 绑定了哪几个知识库
     """
     session_id: int
-    chat_mode: str = "chat"           # chat / agent
+    chat_mode: str = "chat"           # chat / agent / snowcoding
     rag_enabled: bool = False         # 检索开关
     kb_ids: List[int] = field(default_factory=list)  # 绑定的知识库 id 列表（最多 3 个）
+    memory_enabled: bool = False      # 记忆开关：开启时回答前检索并注入记忆
+    agent_tier: str = "low"           # Agent 档位上限：low / high / max

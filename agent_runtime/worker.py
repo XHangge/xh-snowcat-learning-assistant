@@ -48,7 +48,8 @@ class XhanggeAgentRuntimeWorker(XhanggeAgentWorker):
 
     def __init__(self, db, session_id, api_messages, settings, *, domain="general",
                  tier="low", collab_mode="auto", project_dir=None, course=None,
-                 memory_context=None, trace_store=None, embedder=None, parent=None):
+                 memory_context=None, skill_context=None, skill_dir=None,
+                 trace_store=None, embedder=None, parent=None):
         super().__init__(db, session_id, api_messages, settings, parent)
         self.domain = "coding" if domain == "coding" else "general"
         self.tier = xhangge_normalize_tier(tier)
@@ -56,6 +57,9 @@ class XhanggeAgentRuntimeWorker(XhanggeAgentWorker):
         self.project_dir = project_dir
         self.course = course
         self.memory_context = memory_context
+        # 挂着的 skill：说明文字进系统提示词，目录对读文件工具只读开放
+        self.skill_context = skill_context
+        self.skill_dir = skill_dir
         self.trace_store = trace_store
         self.embedder = embedder
         self.run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -87,17 +91,19 @@ class XhanggeAgentRuntimeWorker(XhanggeAgentWorker):
 
     def _tools_factory(self, domain, tool_names=None):
         """按领域造工具，再按名字筛（None=全部，[]=不要工具）。"""
+        read_dirs = [self.skill_dir] if self.skill_dir else None
         if domain == "coding":
             from snowcoding.tools.builder import xhangge_build_coding_tools
 
             tools = xhangge_build_coding_tools(
                 self.settings, self.project_dir, self._xhangge_report_step,
-                self._save_outline, self._set_chapter)
+                self._save_outline, self._set_chapter, extra_read_dirs=read_dirs)
         else:
             from services.xhangge_agent_service import xhangge_build_tools
 
             tools = xhangge_build_tools(
-                self.db, self.session_id, self.settings, self._xhangge_report_step)
+                self.db, self.session_id, self.settings, self._xhangge_report_step,
+                extra_read_dirs=read_dirs)
         if tool_names is None:
             return tools
         wanted = set(tool_names)
@@ -164,6 +170,7 @@ class XhanggeAgentRuntimeWorker(XhanggeAgentWorker):
             work_dir=self._work_dir(),
             course=self.course,
             memory_context=self.memory_context,
+            skill_context=self.skill_context,
         )
         ctx.emit_text = self.chunk_received.emit
         ctx.report_step = self._xhangge_report_step
@@ -263,17 +270,26 @@ class XhanggeAgentRuntimeWorker(XhanggeAgentWorker):
                 pass
 
             # 2. 路由（自身已做全面降级；这里再兜一层）
-            try:
-                from agent_runtime.router import xhangge_route
-
-                route = await xhangge_route(ctx, embedder=self.embedder)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                ctx.event("error", where="router", message=f"路由失败，走 react 喵：{e}")
+            #    挂着 skill 时不走路由：skill 自己规定了做事步骤（比如"先跑 3 条，等用户确认"），
+            #    交给单 agent 照着说明一步步做，别让规划器或预设流程把步骤拆乱
+            if self.skill_context:
                 route = XhanggeRoutePlan(
                     execution="react", agents=["coding" if self.domain == "coding" else "general"],
-                    tier=self.tier, reason="路由失败兜底喵", source="default")
+                    tier=self.tier, reason="挂着 skill，单 agent 按 skill 说明执行喵", source="skill")
+                ctx.event("route", layer="final", **route.to_dict())
+            else:
+                try:
+                    from agent_runtime.router import xhangge_route
+
+                    route = await xhangge_route(ctx, embedder=self.embedder)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    ctx.event("error", where="router", message=f"路由失败，走 react 喵：{e}")
+                    route = XhanggeRoutePlan(
+                        execution="react",
+                        agents=["coding" if self.domain == "coding" else "general"],
+                        tier=self.tier, reason="路由失败兜底喵", source="default")
             ctx.route = route
             ctx.state.set_mode(route.execution, route.multi_agent, route.collab_mode)
             self.run_info.emit({

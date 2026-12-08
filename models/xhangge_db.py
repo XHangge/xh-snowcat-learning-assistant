@@ -5,16 +5,18 @@ xhangge_db —— SQLite 数据库层（负责"记忆"）
 所有数据都保存在本地一个 SQLite 数据库文件里：
     ~/.xh_snowcat/xhangge_chat.db
 
-数据表结构（原有 2 张 + 新增 5 张）：
+数据表结构（原有 2 张 + 新增 6 张）：
 
 1. sessions   会话表：id / title / created_at
               改造后追加两列：xhangge_chat_mode、xhangge_rag_enabled
+              （后来又加了记忆开关、Agent 档位、当前挂着的 skill：xhangge_active_skill）
 2. messages   消息表：id / session_id / role / content / created_at
 3. xhangge_knowledge_bases    知识库元信息（名字、容量、对应的 Chroma collection）
 4. xhangge_kb_files           每个知识库里有哪些文件（含副本路径、块数）
 5. xhangge_session_kb_links   会话 ↔ 知识库 绑定关系（多对多，每会话最多 3 个）
 6. xhangge_model_configs      在线大模型 API 配置（全表只有一行 is_active=1）
 7. xhangge_skill_tasks        学习文档 / 问答集的生成记录
+8. xhangge_skill_usage        「/」调用 skill 的次数和最近使用时间（提示框排序用）
 
 向量数据放在独立的 Chroma 向量库里边：（~/.xh_snowcat/xhangge_chroma/），这个数据库只存元信息。
 
@@ -199,6 +201,17 @@ class XhanggeDatabase:
             )
             """
         )
+        # 「/」调用 skill 的使用统计：提示框按"最常用"排序就靠它。
+        # 按 skill 名记，不分会话（常用是你这个人的习惯，不是某个会话的）。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS xhangge_skill_usage (
+                skill_name   TEXT    PRIMARY KEY,
+                use_count    INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT    NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def _xhangge_migrate(self):
@@ -243,6 +256,11 @@ class XhanggeDatabase:
                 "xhangge_agent_tier",
                 "ALTER TABLE sessions ADD COLUMN xhangge_agent_tier "
                 "TEXT NOT NULL DEFAULT 'low'",
+            ),
+            (
+                "xhangge_active_skill",
+                "ALTER TABLE sessions ADD COLUMN xhangge_active_skill "
+                "TEXT NOT NULL DEFAULT ''",
             ),
         ]
         changed = False
@@ -417,7 +435,7 @@ class XhanggeDatabase:
 
         row = self._conn.execute(
             "SELECT xhangge_chat_mode, xhangge_rag_enabled, xhangge_memory_enabled, "
-            "xhangge_agent_tier FROM sessions WHERE id = ?",
+            "xhangge_agent_tier, xhangge_active_skill FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -430,7 +448,16 @@ class XhanggeDatabase:
             kb_ids=self.xhangge_get_session_kb_ids(session_id),
             memory_enabled=bool(row["xhangge_memory_enabled"]),
             agent_tier=row["xhangge_agent_tier"] or "low",
+            active_skill=row["xhangge_active_skill"] or "",
         )
+
+    def xhangge_set_session_skill(self, session_id, skill_name):
+        """记住这个会话挂着哪个 skill（传空字符串 = 卸下）。"""
+        self._conn.execute(
+            "UPDATE sessions SET xhangge_active_skill = ? WHERE id = ?",
+            ((skill_name or "").strip(), session_id),
+        )
+        self._conn.commit()
 
     def xhangge_set_session_memory_enabled(self, session_id, enabled):
         """记住这个会话的记忆开关（开启时回答前检索并注入记忆）。"""
@@ -946,6 +973,26 @@ class XhanggeDatabase:
         )
         self._conn.commit()
         return cursor.lastrowid
+
+    def xhangge_record_skill_use(self, skill_name):
+        """「/skill名」真正发出去一次，就给它记一次（次数 +1，刷新最近使用时间）。"""
+        name = (skill_name or "").strip()
+        if not name:
+            return
+        self._conn.execute(
+            "INSERT INTO xhangge_skill_usage (skill_name, use_count, last_used_at) "
+            "VALUES (?, 1, ?) ON CONFLICT(skill_name) DO UPDATE SET "
+            "use_count = use_count + 1, last_used_at = excluded.last_used_at",
+            (name, self._now()),
+        )
+        self._conn.commit()
+
+    def xhangge_get_skill_usage(self):
+        """读全部使用统计，返回 {skill 名: (次数, 最近使用时间)}。"""
+        rows = self._conn.execute(
+            "SELECT skill_name, use_count, last_used_at FROM xhangge_skill_usage"
+        ).fetchall()
+        return {row["skill_name"]: (row["use_count"], row["last_used_at"]) for row in rows}
 
     # --------------------------------------------------------
     # 收尾

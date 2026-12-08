@@ -61,6 +61,15 @@ XHANGGE_SKILL_MENU = [
 # 记流水（xhangge_skill_tasks 表）时用。
 XHANGGE_SKILL_DB_TYPES = {key: (s_type, depth) for key, _, s_type, depth in XHANGGE_SKILL_MENU}
 
+# 「/」调用时的命令名：(技能标识, 英文命令名, 中文别名)
+# 两个名字都能调用、都能前缀匹配，比如 /qa-shallow 和 /浅浅学喵 是同一个。
+XHANGGE_SKILL_COMMANDS = [
+    ("doc", "doc", "学习文档"),
+    ("qa_shallow", "qa-shallow", "浅浅学喵"),
+    ("qa_medium", "qa-medium", "中中学喵"),
+    ("qa_deep", "qa-deep", "重重学喵"),
+]
+
 
 def xhangge_detect_skill(text):
     """看一眼用户消息，判断是不是在喊学习技能。

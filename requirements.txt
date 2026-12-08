@@ -36,5 +36,8 @@ cryptography==46.0.3
 ddgs==9.16.0            # DuckDuckGo 搜索（免费、不需要 Key，原名 duckduckgo-search）
 tavily-python==0.8.1    # Tavily 搜索（效果更好，需要自己去官网申请 Key）
 
+# ---- Skill：解析 SKILL.md 开头的 YAML 配置（多行 description、嵌套 metadata）----
+PyYAML==6.0.3
+
 # ---- 打包工具（只在打包成 .app 时才用到）----
 pyinstaller==6.22.2

@@ -23,6 +23,7 @@ from services.xhangge_agent_service import (
     _xhangge_command_env,
     _xhangge_do_search,
     _xhangge_guard_path,
+    _xhangge_guard_read_path,
 )
 from snowcoding.skills import registry as skills_registry
 
@@ -31,7 +32,7 @@ XHANGGE_SNOWCODING_HITL_TOOLS = ("xhangge_delete_file", "xhangge_run_command")
 
 
 def xhangge_build_coding_tools(
-    settings, project_dir, report_step, save_outline_cb, set_chapter_cb
+    settings, project_dir, report_step, save_outline_cb, set_chapter_cb, extra_read_dirs=None
 ):
     """造一套 snowcoding 教学工具。
 
@@ -41,6 +42,7 @@ def xhangge_build_coding_tools(
         report_step    —— 汇报进度回调 (icon, text)
         save_outline_cb(title, chapters) —— 落库大纲并通知界面
         set_chapter_cb(index)            —— 推进章节并通知界面
+        extra_read_dirs —— 额外允许「只读」的目录（本会话挂着的 skill 文件夹），可不传
     返回：工具列表
     """
     from langchain_core.tools import tool
@@ -74,8 +76,8 @@ def xhangge_build_coding_tools(
     # ---------------- 文件系统（锁定项目目录） ----------------
     @tool
     def xhangge_read_file(path: str) -> str:
-        """读项目目录里某个文件的内容。批改学生代码前必须先读。"""
-        resolved, err = _xhangge_guard_path(work_dir, path, must_be_file=True)
+        """读项目目录里某个文件的内容（挂着 skill 时也能读 skill 目录里的文件，只读）。批改学生代码前必须先读。"""
+        resolved, err = _xhangge_guard_read_path(work_dir, extra_read_dirs, path)
         if resolved is None:
             return err
         step("read_file", f"读取文件：{resolved.name}")

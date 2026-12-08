@@ -1548,6 +1548,58 @@ QFrame#XhConflictRow {{
 }}
 QFrame#XhConflictRow QLabel {{ background: transparent; color: {warn_fg}; font-size: 12px; }}
 """
+_XHANGGE_NEW_WIDGETS_QSS_TEMPLATE += """
+/* ==================== 🧩 Skill：「/」提示框 + 挂载标签 + 设置页列表 ==================== */
+QFrame#XhSkillPopup {{
+    background: {card_bg};
+    border: 2px solid {accent};
+    border-radius: 12px;
+}}
+QListWidget#XhSkillPopupList {{
+    background: transparent;
+    color: {body_fg};
+    border: none;
+    font-size: 12px;
+    outline: none;
+}}
+QListWidget#XhSkillPopupList::item, QListWidget#XhSkillDirList::item,
+QListWidget#XhSkillList::item {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: {body_fg};
+}}
+QListWidget#XhSkillPopupList::item:hover, QListWidget#XhSkillDirList::item:hover,
+QListWidget#XhSkillList::item:hover {{
+    background: {nav_hover};
+}}
+QListWidget#XhSkillPopupList::item:selected, QListWidget#XhSkillDirList::item:selected,
+QListWidget#XhSkillList::item:selected {{
+    background: {nav_sel_bg};
+    color: {nav_sel_fg};
+}}
+QListWidget#XhSkillDirList, QListWidget#XhSkillList {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 2px solid {border};
+    border-radius: 12px;
+    font-size: 12px;
+    outline: none;
+}}
+QListWidget#XhSkillList::item:disabled {{ color: {muted_fg}; }}
+QAbstractButton#XhSkillTag {{
+    background: {ghost_hover};
+    color: {accent_text};
+    border: 2px solid {accent};
+    border-radius: 13px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: bold;
+}}
+QAbstractButton#XhSkillTag:hover {{ background: {card_bg}; }}
+QAbstractButton#XhSkillTag:disabled {{ background: {disabled_bg}; color: {muted_fg}; border-color: {border}; }}
+"""
 
 
 def _xhangge_new_widgets_qss(theme_key: str) -> str:

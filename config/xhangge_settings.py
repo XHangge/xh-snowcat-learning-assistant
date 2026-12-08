@@ -216,6 +216,16 @@ XHANGGE_AGENT_MAX_STEPS = 25
 XHANGGE_SKILL_CONTEXT_MESSAGES = 30
 
 # ============================================================
+# 「/」调用 skill 相关配置
+# ============================================================
+# 挂载的 skill 正文最多带多少字给模型（超出部分截掉，Agent 模式会提示它自己读原文）
+XHANGGE_SKILL_BODY_LIMIT = 30000
+# 输入框只打「/」时，提示框显示最常用的几个
+XHANGGE_SKILL_POPUP_TOP = 3
+# 打了前缀之后，提示框最多显示几条匹配
+XHANGGE_SKILL_POPUP_MAX = 8
+
+# ============================================================
 # 默认用户名
 # ============================================================
 # 用户没有设置名字时，雪花喵就叫他"杂狗"（爱称喵）
@@ -312,6 +322,9 @@ def load_xhangge_settings():
         "agent_tier": "low",
         "agent_collab_mode": "auto",
         "online_context_window": XHANGGE_ONLINE_CONTEXT_WINDOW,
+        # ---- 外部 skill 目录（「🧩 Skill 喵」页可改）----
+        # 列表顺序就是同名时的优先级：靠前的生效。默认空：只用项目内置的 skill。
+        "skill_dirs": [],
     }
     try:
         if SETTINGS_PATH.exists():

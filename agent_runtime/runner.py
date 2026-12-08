@@ -165,6 +165,9 @@ def _xhangge_system_prompt(ctx, spec, extra_system, top_level):
                      "请正确引用；不要假定外部 python/pip 等工具一定存在。")
     if extra_system:
         parts.append(extra_system)
+    # 挂着的 skill：说明 + 目录位置（每个 agent 都带上，子步骤也要按 skill 的规矩做事）
+    if getattr(ctx, "skill_context", None):
+        parts.append(str(ctx.skill_context))
     lessons = (ctx.extra or {}).get("lessons") if isinstance(ctx.extra, dict) else None
     if lessons:
         parts.append("【过往经验教训（参考，情况变了别硬套喵）】\n" + str(lessons))

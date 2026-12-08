@@ -14,8 +14,8 @@ chat_area —— 聊天区（软件的正中心）
   用户的气泡用 QLabel 显示纯文本就够了。
 """
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -37,6 +37,7 @@ from gui.xhangge_avatars import (
     xhangge_paw_cursor,
     xhangge_user_label,
 )
+from gui.xhangge_skill_popup import XhanggeSkillPopup
 from services.xhangge_skill_service import XHANGGE_SKILL_MENU
 
 # 雪花喵回答前显示的"思考中"提示文字（Markdown 斜体语法）
@@ -92,18 +93,26 @@ class XhanggeInputEdit(QTextEdit):
 
     # 按下回车时发出的信号（输入框自己不发送消息，交给外层处理）
     enter_pressed = Signal()
+    # 输入框失去焦点（聊天区据此收起「/」提示框）
+    focus_lost = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         # 打字时显示粉色 I 型光标（QTextEdit 的编辑区是 viewport）
         self.viewport().setCursor(xhangge_ibeam_cursor())
+        # 按键拦截：「/」提示框开着时，↑↓ / 回车 / Tab / Esc 先交给它处理。
+        # 由聊天区设置成一个函数，返回 True 表示这个键已经被用掉了。
+        self.key_interceptor = None
 
     def keyPressEvent(self, event: QKeyEvent):
         """重写按键处理：这段在判断"按下的是哪个键"。
 
+        - 「/」提示框开着时，先让它处理 ↑↓ / 回车 / Tab / Esc
         - 普通回车（没按住 Shift）→ 发出 enter_pressed 信号（= 想发送）
         - Shift + 回车 → 正常换行（调用父类的默认处理）
         """
+        if self.key_interceptor is not None and self.key_interceptor(event):
+            return
         is_enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
         shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if is_enter and not shift_held:
@@ -111,6 +120,10 @@ class XhanggeInputEdit(QTextEdit):
             return  # 不再交给父类处理（父类会把它当成换行）
         # 其它按键（包括 Shift+回车）走默认行为
         super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.focus_lost.emit()
 
 
 class XhanggeMarkdownBubble(QTextBrowser):
@@ -174,6 +187,7 @@ class XhanggeChatArea(QWidget):
     collab_changed = Signal(str)           # 协作模式变化
     tasks_requested = Signal()             # 打开后台任务面板
     trace_viewer_requested = Signal(str)   # 打开轨迹查看器（参数：run_id，可空）
+    skill_unmount_requested = Signal()     # 点了「🧩 xxx ✕」标签：卸下本会话挂着的 skill
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -270,6 +284,16 @@ class XhanggeChatArea(QWidget):
         input_layout.addWidget(self.send_btn)
         root.addWidget(input_bar)
 
+        # ---- 「/」skill 提示框：浮在输入框上方的子控件（不抢输入框的焦点）----
+        # skill_provider 由主窗口注入：provider(已打的前缀) -> 候选 skill 列表。
+        # 聊天区只管显示和按键，不碰数据库和 skill 清单。
+        self.skill_provider = None
+        self._skill_popup = XhanggeSkillPopup(self)
+        self._skill_popup.skill_chosen.connect(self._complete_skill)
+        self.input_edit.textChanged.connect(self._on_input_text_changed)
+        self.input_edit.key_interceptor = self._on_input_key
+        self.input_edit.focus_lost.connect(self._skill_popup.hide)
+
         # 显示欢迎语（第一次打开时聊天区中间的可爱提示）
         self._welcome_label = None
         self._show_welcome()
@@ -359,6 +383,15 @@ class XhanggeChatArea(QWidget):
         self.snow_btn.toggled.connect(self._on_snow_toggled)
         layout.addWidget(self.snow_btn)
 
+        # ---- 本会话挂着的 skill（「/名字」调用后出现；点一下卸下）----
+        self.skill_tag_btn = QPushButton("")
+        self.skill_tag_btn.setObjectName("XhSkillTag")
+        self.skill_tag_btn.setCursor(xhangge_hand_cursor())
+        self.skill_tag_btn.clicked.connect(self.skill_unmount_requested.emit)
+        self.skill_tag_btn.hide()
+        self._active_skill_name = ""
+        layout.addWidget(self.skill_tag_btn)
+
         layout.addStretch(1)  # 弹簧：按钮靠左，右边留白
 
         # ---- 右侧：上下文用量 + 后台任务 + 执行轨迹（图标按钮，省地方）----
@@ -412,10 +445,24 @@ class XhanggeChatArea(QWidget):
             if not combo.isHidden():
                 total += combo.sizeHint().width()
                 count += 1
+        if not self.skill_tag_btn.isHidden():
+            total += self.skill_tag_btn.fontMetrics().horizontalAdvance(
+                self._skill_tag_text(level)) + 30
+            count += 1
         total += self.context_label.fontMetrics().horizontalAdvance(
             self._context_text(level >= 2)) + 8
         total += 2 * (self.tasks_btn.sizeHint().width())
         return total + 8 * (count + 3) + 32
+
+    def _skill_tag_text(self, level):
+        """skill 标签三档文字：完整名字（最长 24 字）/ 短名字（14 字）/ 只剩图标。"""
+        name = self._active_skill_name
+        if level >= 2:
+            return "🧩 ✕"
+        limit = 24 if level == 0 else 14
+        if len(name) > limit:
+            name = name[:limit - 1] + "…"
+        return f"🧩 {name} ✕"
 
     def _context_text(self, compact):
         usage = self._context_usage
@@ -443,6 +490,7 @@ class XhanggeChatArea(QWidget):
         self._toolbar_compact = compact
         for key, btn in self._toolbar_buttons().items():
             btn.setText(self._TOOLBAR_TEXTS[key][level][1 if btn.isChecked() else 0])
+        self.skill_tag_btn.setText(self._skill_tag_text(level))
         self.context_label.setText(self._context_text(compact))
 
 
@@ -647,6 +695,90 @@ class XhanggeChatArea(QWidget):
         )
 
     # ============================================================
+    # 「/」调用 skill：提示框 + 挂载标签
+    # ============================================================
+    def _skill_prefix(self):
+        """输入框开头是「/」、而且还在打名字（没打空格）时，返回已打的前缀；否则 None。"""
+        text = self.input_edit.toPlainText()
+        if not text.startswith("/"):
+            return None
+        prefix = text[1:]
+        if any(ch.isspace() for ch in prefix):
+            return None
+        return prefix
+
+    def _on_input_text_changed(self):
+        """输入框内容变了：在打「/名字」就弹出 / 刷新提示框，否则收起。"""
+        prefix = self._skill_prefix()
+        entries = []
+        if prefix is not None and self.skill_provider is not None:
+            try:
+                entries = self.skill_provider(prefix)
+            except Exception:
+                entries = []  # 清单读坏了也不能影响打字
+        if self._skill_popup.set_entries(entries):
+            self._position_skill_popup()
+            self._skill_popup.show()
+            self._skill_popup.raise_()
+        else:
+            self._skill_popup.hide()
+
+    def _position_skill_popup(self):
+        """把提示框摆在输入框正上方，左边和输入框对齐。"""
+        edit_pos = self.input_edit.mapTo(self, QPoint(0, 0))
+        height = self._skill_popup.preferred_height()
+        width = max(260, min(self.input_edit.width(), 560))
+        self._skill_popup.setGeometry(
+            edit_pos.x(), max(0, edit_pos.y() - height - 6), width, height
+        )
+
+    def _on_input_key(self, event):
+        """输入框的按键先给提示框看：开着时 ↑↓ 选择、回车 / Tab 补全、Esc 收起。"""
+        popup = self._skill_popup
+        if not popup.isVisible():
+            return False
+        key = event.key()
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            popup.move_selection(-1 if key == Qt.Key.Key_Up else 1)
+            return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            name = popup.current_name()
+            if name:
+                self._complete_skill(name)
+            else:
+                popup.hide()
+            return True
+        if key == Qt.Key.Key_Escape:
+            popup.hide()
+            return True
+        return False
+
+    def _complete_skill(self, name):
+        """补全：把输入框里的「/前缀」换成「/完整名字 」，光标放到最后接着打。"""
+        self._skill_popup.hide()
+        # 走到这里时输入框里只有「/前缀」（有空格就不会弹框），整段替换就行
+        self.input_edit.setPlainText(f"/{name} ")
+        cursor = self.input_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.input_edit.setTextCursor(cursor)
+        self.input_edit.setFocus()
+
+    def set_active_skill(self, name, description=""):
+        """显示 / 隐藏工具条上的「🧩 skill名 ✕」标签（name 为空 = 本会话没挂 skill）。"""
+        self._active_skill_name = (name or "").strip()
+        self.skill_tag_btn.setVisible(bool(self._active_skill_name))
+        if self._active_skill_name:
+            tip = f"本会话挂着 skill「/{self._active_skill_name}」，后面每条消息都会带着它的说明喵"
+            if description:
+                tip += "\n" + description[:300]
+            self.skill_tag_btn.setToolTip(tip + "\n点一下卸下")
+        self._refresh_toolbar()
+
+    def active_skill_name(self):
+        """工具条上当前显示的 skill 名（没挂返回空字符串）。"""
+        return self._active_skill_name
+
+    # ============================================================
     # 发送 / 停止 相关
     # ============================================================
     def _on_send_clicked(self):
@@ -687,6 +819,7 @@ class XhanggeChatArea(QWidget):
         self.snow_btn.setEnabled(not streaming)
         self.tier_combo.setEnabled(not streaming)
         self.collab_combo.setEnabled(not streaming)
+        self.skill_tag_btn.setEnabled(not streaming)
         # 手动刷新样式（改 property 后 Qt 不会自动重算 QSS，要"擦一遍再画一遍"）
         self.send_btn.style().unpolish(self.send_btn)
         self.send_btn.style().polish(self.send_btn)
@@ -707,7 +840,8 @@ class XhanggeChatArea(QWidget):
             "（点下方「🤖 Agent 喵」可以让我自己动手干活：\n"
             "查资料、翻知识库、改文件、跑命令喵 🐾）\n"
             "（聊完之后，点「📖 学习文档喵」\n"
-            "可以把聊过的内容变成文档或问答集复习喵 ✍️）"
+            "可以把聊过的内容变成文档或问答集复习喵 ✍️）\n"
+            "（输入框开头打「/」可以调用 skill 喵 🧩）"
         )
         self._welcome_label.setObjectName("WelcomeLabel")
         self._welcome_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1007,3 +1141,6 @@ class XhanggeChatArea(QWidget):
         super().resizeEvent(event)
         self._apply_bubble_max_width()
         self._refresh_toolbar()
+        popup = getattr(self, "_skill_popup", None)
+        if popup is not None and popup.isVisible():
+            self._position_skill_popup()

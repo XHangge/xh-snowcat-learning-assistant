@@ -59,6 +59,13 @@ from services.xhangge_skill_service import (
     build_skill_messages,
     xhangge_detect_skill,
 )
+from services.xhangge_skill_registry import (
+    xhangge_available_skills,
+    xhangge_build_skill_context,
+    xhangge_find_skill,
+    xhangge_parse_skill_command,
+    xhangge_suggest_skills,
+)
 from snowcoding.agents.xhangge_coding_agent import XhanggeSnowcodingWorker
 from agent_runtime.worker import XhanggeAgentRuntimeWorker
 
@@ -185,6 +192,8 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         # 正在跑的学习技能标识（None = 这次是普通聊天）。
         # 生成完成后要靠它判断"这算一次技能使用"，写进流水表。
         self._active_skill = None
+        # 「/」能调用的 skill 清单缓存（提示框边打字边查，不用每个字都扫一遍目录）
+        self._skill_cache = None
         # 上次导出 .md 时选的文件夹（这次导出默认从那里开始）。
         # 只存在内存里，重启软件回到用户主目录。
         self._last_export_dir = ""
@@ -311,6 +320,9 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.collab_changed.connect(self._on_collab_changed)
         self.chat_area.tasks_requested.connect(self._xhangge_open_task_panel)
         self.chat_area.trace_viewer_requested.connect(self._xhangge_open_trace_viewer)
+        # 「/」调用 skill：提示框的候选由这里提供，标签上的 ✕ 由这里卸下
+        self.chat_area.skill_provider = self._xhangge_skill_suggestions
+        self.chat_area.skill_unmount_requested.connect(self._on_skill_unmount)
 
     # ============================================================
     # 窗口控制（标题栏按钮的动作用）
@@ -350,7 +362,8 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
     def _on_send_requested(self, text):
         """用户发出一条消息：完整的"问雪花喵"流程。
 
-        入口处先看一眼关键词：如果用户是在喊学习技能
+        入口处先看是不是「/skill名」：学习文档 4 档走生成流程，其余 skill 挂到会话上；
+        再看关键词：如果用户是在喊学习技能
         （比如"把刚才讲的生成浅浅学喵"），就走技能流程而不是普通聊天。
         """
         # 双保险：生成中不允许再发（按钮此时是"停止"）
@@ -360,8 +373,22 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         if self.current_session_id is None:
             self.current_session_id = self.db.create_session()
 
+        # ---- 「/skill名」调用（发送时重新扫一遍目录，拿最新的清单）----
+        command = xhangge_parse_skill_command(text, self._xhangge_skills(fresh=True))
+        if command is not None and command[0].source == "learning":
+            self._xhangge_run_learning_command(command[0], text)
+            return
+        if command is not None:
+            entry = command[0]
+            self.db.xhangge_record_skill_use(entry.name)
+            self.db.xhangge_set_session_skill(self.current_session_id, entry.name)
+            self.chat_area.set_active_skill(entry.name, entry.description)
+        # 本会话挂着的 skill（找不到了会自动卸下并提示）
+        active_skill = self._xhangge_active_skill(warn=True)
+
         # ---- 关键词识别：这条消息是在喊技能吗？ ----
-        skill_key = xhangge_detect_skill(text)
+        # 挂着 skill 时不认关键词：像「整理成文档」这种话，应该交给挂着的 skill 去做
+        skill_key = xhangge_detect_skill(text) if active_skill is None else None
 
         # 1. 把用户消息存进数据库；如果这是会话的第一句，
         #    顺便把会话标题改成这句话的前 20 个字
@@ -447,6 +474,10 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         else:
             rag_section = ""
 
+        # ---- 3.55 挂着的 skill：说明接在系统提示词最后（聊天模式读不了文件、跑不了脚本）----
+        if active_skill is not None:
+            system_prompt += "\n\n" + xhangge_build_skill_context(active_skill, "chat")
+
         # ---- 3.6 记忆：开关开启时判断要不要检索，命中就作为"紧邻本轮问题的一条消息" ----
         memory_text = self._xhangge_memory_message(state, text)
         history = self._xhangge_history_for_model(state)
@@ -496,7 +527,10 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         history = self.db.get_messages(self.current_session_id)
         question = history[-1]["content"] if history else ""
         memory_text = self._xhangge_memory_message(state, question)
-        self._xhangge_update_context_usage("", history, memory_text, "")
+        # 挂着的 skill：正文 + 目录交给运行时（目录对读文件工具只读开放）
+        active_skill = self._xhangge_active_skill(state)
+        skill_context = xhangge_build_skill_context(active_skill, "agent") if active_skill else None
+        self._xhangge_update_context_usage(skill_context or "", history, memory_text, "")
 
         self._worker = XhanggeAgentRuntimeWorker(
             self.db, self.current_session_id, history, self.xhangge_all_settings,
@@ -506,6 +540,8 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
             project_dir=project_dir,
             course=course,
             memory_context=memory_text,
+            skill_context=skill_context,
+            skill_dir=active_skill.skill_dir if active_skill else None,
             trace_store=self._xhangge_trace_store(),
         )
         self._worker.chunk_received.connect(self._on_chunk)
@@ -737,6 +773,92 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self._enter_streaming_ui_state()
         self._start_chat_worker(api_messages)
 
+    # ============================================================
+    # 「/」调用 skill（内置学习文档 / 脚手架 + 外部目录）
+    # ============================================================
+    def _xhangge_skills(self, fresh=False):
+        """生效的 skill 清单。提示框边打字边查用缓存；fresh=True 重新扫一遍目录。"""
+        if fresh or self._skill_cache is None:
+            self._skill_cache = xhangge_available_skills(
+                self.xhangge_all_settings.get("skill_dirs") or [])
+        return self._skill_cache
+
+    def _xhangge_skill_suggestions(self, prefix):
+        """给聊天区提示框的候选：刚打「/」时重新扫目录，接着打前缀时用缓存。"""
+        entries = self._xhangge_skills(fresh=not prefix)
+        try:
+            usage = self.db.xhangge_get_skill_usage()
+        except Exception:
+            usage = {}
+        return xhangge_suggest_skills(prefix, entries, usage)
+
+    def _xhangge_run_learning_command(self, entry, text):
+        """「/doc」「/浅浅学喵 重点讲第二部分」这类命令：和 📖 按钮走同一套生成流程。
+
+        和按钮一样先看本会话聊没聊过东西；没聊过就提醒，不生成、也不记次数。
+        命令后面跟的话会作为用户消息存下来，生成时模型能看到这份补充要求。
+        """
+        history = self.db.get_messages(self.current_session_id, exclude_skill=True)
+        if not history:
+            show_warning_dialog(
+                self,
+                "还没有可以整理的内容喵",
+                "这个会话里还没聊过东西喵～\n\n"
+                "先问雪花喵几个问题，\n"
+                "再用「/" + entry.name + "」把学到的整理成资料喵 ✨",
+            )
+            return
+        self.db.xhangge_record_skill_use(entry.name)
+        self.db.add_message(self.current_session_id, "user", text)
+        self.db.ensure_session_title(self.current_session_id, text)
+        self.chat_area.add_user_message(text)
+        self._start_skill_stream(entry.learning_key)
+
+    def _xhangge_active_skill(self, state=None, warn=False):
+        """本会话挂着的 skill（XhanggeSkillEntry）；没挂返回 None。
+
+        挂着的 skill 找不到了（目录被移除 / SKILL.md 没了）就自动卸下；
+        warn=True 时弹窗说一声（发消息时用，这条消息照常按普通方式回答）。
+        """
+        if self.current_session_id is None:
+            return None
+        if state is None:
+            state = self.db.xhangge_get_session_state(self.current_session_id)
+        name = state.active_skill
+        if not name:
+            return None
+        entry = xhangge_find_skill(name, self._xhangge_skills())
+        if entry is not None and entry.source != "learning":
+            return entry
+        self.db.xhangge_set_session_skill(self.current_session_id, "")
+        self.chat_area.set_active_skill("")
+        if warn:
+            show_warning_dialog(
+                self,
+                "skill 找不到了喵",
+                "本会话挂着的 skill「/" + name + "」找不到了喵\n"
+                "（放它的目录被移除了，或者 SKILL.md 没了）。\n\n"
+                "已经帮你卸下，这条消息先按普通方式回答喵。",
+            )
+        return None
+
+    def _xhangge_refresh_skill_tag(self, state=None):
+        """切换 / 删除会话后，让工具条上的 skill 标签和数据库里记的一致。"""
+        if self.current_session_id is None:
+            self.chat_area.set_active_skill("")
+            return
+        if state is None:
+            state = self.db.xhangge_get_session_state(self.current_session_id)
+        entry = xhangge_find_skill(state.active_skill, self._xhangge_skills())
+        self.chat_area.set_active_skill(state.active_skill, entry.description if entry else "")
+
+    def _on_skill_unmount(self):
+        """点了工具条上的「🧩 xxx ✕」：卸下本会话挂着的 skill。"""
+        if self._worker is not None or self.current_session_id is None:
+            return
+        self.db.xhangge_set_session_skill(self.current_session_id, "")
+        self.chat_area.set_active_skill("")
+
     def _on_chunk(self, piece):
         """收到一小段模型文字 → 追加到气泡（打字机效果）。"""
         self.chat_area.append_chunk(piece)
@@ -886,6 +1008,7 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.set_mode("chat")
         self.chat_area.set_memory_enabled(False)
         self.chat_area.set_tier("low")
+        self.chat_area.set_active_skill("")
         self.chat_area.set_context_usage(None)
         self._refresh_sessions()
 
@@ -946,6 +1069,7 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
             else:
                 self.current_session_id = self.db.create_session()
                 self.chat_area.clear_chat()
+            self._xhangge_refresh_skill_tag()
         self._refresh_sessions()
 
     # ============================================================
@@ -1049,6 +1173,8 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         # 用 update 合并才不会把它没碰过的项弄丢。
         self.xhangge_all_settings.update(new_settings)
         xhangge_config.save_xhangge_settings(self.xhangge_all_settings)
+        # skill 目录可能改了：下次打「/」时重新扫
+        self._skill_cache = None
 
     def _on_backend_changed(self):
         """模型后端换了（本地↔在线，或换了模型名）。
@@ -1116,6 +1242,7 @@ class XhanggeMainWindow(XhanggeWorkerOwner, QMainWindow):
         self.chat_area.set_mode(state.chat_mode)
         self.chat_area.set_memory_enabled(state.memory_enabled)
         self.chat_area.set_tier(state.agent_tier)
+        self._xhangge_refresh_skill_tag(state)
         self.chat_area.set_collab_mode(
             self.xhangge_all_settings.get("agent_collab_mode", "auto"))
         self.chat_area.set_context_usage(None)

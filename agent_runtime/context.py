@@ -73,6 +73,7 @@ class XhanggeRunContext:
     work_dir: Optional[str] = None              # Agent 工作目录 / snowcoding 项目目录
     course: Any = None                          # snowcoding 课程状态（coding 领域）
     memory_context: Optional[str] = None        # 记忆系统给的上下文（紧邻本轮问题）
+    skill_context: Optional[str] = None         # 本会话挂着的 skill 说明（「/skill名」调用后带上）
     route: Optional[XhanggeRoutePlan] = None
 
     # ---- 与界面 / 外界交互的回调（worker 注入；测试可传桩）----

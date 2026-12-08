@@ -146,13 +146,36 @@ def _xhangge_guard_path(work_dir, raw_path, must_be_file=None):
     return resolved, ""
 
 
+def _xhangge_guard_read_path(work_dir, read_dirs, raw_path):
+    """读文件专用的围栏：工作目录之外，再放行几个「只读目录」。
+
+    只读目录目前就是本会话挂着的 skill 的文件夹：skill 说明里常写
+    「先读 references/xxx.md」，不放行的话 Agent 根本看不到这些文件。
+    这里只管"读"：写文件、删文件仍然走 _xhangge_guard_path，skill 目录写不进去。
+
+    相对路径先按工作目录找；工作目录里没有这个文件，再按只读目录找。
+    返回值和 _xhangge_guard_path 一样：(Path, "") 或 (None, 错误说明)。
+    """
+    target, err = _xhangge_guard_path(work_dir, raw_path, must_be_file=True)
+    if target is not None:
+        return target, ""
+    p = Path(raw_path).expanduser()
+    for raw_base in read_dirs or ():
+        base = Path(raw_base).expanduser().resolve()
+        candidate = (p if p.is_absolute() else base / p).resolve()
+        inside = candidate == base or base in candidate.parents
+        if inside and candidate.is_file():
+            return candidate, ""
+    return None, err
+
+
 # ============================================================
 # 工具工厂：给一次 Agent 运行造一套工具
 # ============================================================
 # 为什么是"工厂"而不是直接写死七个函数：
 # 工具需要知道"这次运行"的现场信息（哪个会话、哪个工作目录、
 # 进度怎么汇报给界面）。用闭包把这些信息包进去，每次运行现造一套。
-def xhangge_build_tools(db, session_id, settings, report_step):
+def xhangge_build_tools(db, session_id, settings, report_step, extra_read_dirs=None):
     """造一套 Agent 工具。
 
     参数：
@@ -160,6 +183,7 @@ def xhangge_build_tools(db, session_id, settings, report_step):
         session_id  —— 当前会话 id
         settings    —— 用户设置（搜索引擎、Key、沙箱超时）
         report_step —— 汇报进度的回调（icon, text），由界面提供
+        extra_read_dirs —— 额外允许「只读」的目录（本会话挂着的 skill 文件夹），可不传
     返回：工具对象列表（LangChain @tool 格式）
     """
     from langchain_core.tools import tool
@@ -236,8 +260,8 @@ def xhangge_build_tools(db, session_id, settings, report_step):
     # ---------------- 读文件 ----------------
     @tool
     def xhangge_read_file(path: str) -> str:
-        """读取工作目录里的一个文本文件的内容。只读不改，不需要用户批准。"""
-        target, err = _xhangge_guard_path(work_dir, path, must_be_file=True)
+        """读取工作目录里的一个文本文件的内容；挂着 skill 时也能读 skill 目录里的文件（只读）。只读不改，不需要用户批准。"""
+        target, err = _xhangge_guard_read_path(work_dir, extra_read_dirs, path)
         if err:
             return err
         step("read_file", f"读文件：{target.name}")

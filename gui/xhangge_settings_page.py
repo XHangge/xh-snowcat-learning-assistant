@@ -27,6 +27,8 @@ xhangge_settings_page —— ⚙️ 设置窗口
 - 要读写配置 → 交给 models/xhangge_db.py 和 config/xhangge_settings.py
 """
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
@@ -73,6 +75,13 @@ from services.xhangge_ollama_deploy import (
     xhangge_get_cached_status,
     xhangge_is_model_installed,
     xhangge_model_name_matches,
+)
+from services.xhangge_skill_registry import (
+    xhangge_clean_skill_dirs,
+    xhangge_list_all_skills,
+    xhangge_scan_skill_root,
+    xhangge_skill_short_desc,
+    xhangge_skill_source_label,
 )
 
 
@@ -285,6 +294,7 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         nav_items = [
             ("🧠 模型喵", True),
             ("🤖 Agent 喵", True),
+            ("🧩 Skill 喵", True),
             ("🔍 搜索喵", True),
             ("🧩 高级喵", True),
             ("🧠 记忆喵", True),
@@ -318,12 +328,13 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         # 套上之后内容超出就出现滚动条，卡片各自保持该有的高度。
         self.pages.addWidget(self._wrap_scroll(self._build_model_page()))       # 第 0 页
         self.pages.addWidget(self._wrap_scroll(self._build_agent_page()))       # 第 1 页
-        self.pages.addWidget(self._wrap_scroll(self._build_search_page()))      # 第 2 页
-        self.pages.addWidget(self._wrap_scroll(self._build_advanced_page()))    # 第 3 页：高级
-        self.pages.addWidget(self._wrap_scroll(self._build_memory_page()))      # 第 4 页：记忆
-        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 5 页：外观
-        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 6 页：我的信息
-        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 7 页
+        self.pages.addWidget(self._wrap_scroll(self._build_skill_page()))       # 第 2 页：Skill
+        self.pages.addWidget(self._wrap_scroll(self._build_search_page()))      # 第 3 页
+        self.pages.addWidget(self._wrap_scroll(self._build_advanced_page()))    # 第 4 页：高级
+        self.pages.addWidget(self._wrap_scroll(self._build_memory_page()))      # 第 5 页：记忆
+        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 6 页：外观
+        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 7 页：我的信息
+        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 8 页
         return self.pages
 
     @staticmethod
@@ -564,6 +575,140 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
 
         layout.addStretch(1)
         return page
+
+    # ========================================================
+    # 🧩 Skill 设置（外部 skill 目录 + 扫描结果）
+    # ========================================================
+    def _build_skill_page(self):
+        """Skill 页：管理外部 skill 目录，列出输入框里「/」能调用的全部 skill。"""
+        page, layout = self._page_shell()
+        layout.addWidget(_xhangge_title("🧩 Skill 设置喵"))
+        layout.addWidget(_xhangge_hint(
+            "在输入框开头打「/」就能调用 skill 喵。项目自带的学习文档 4 档和 snowcoding 脚手架一直都在；"
+            "想用别的 skill，就在下面添加放 skill 的目录。"
+        ))
+
+        # ---- 卡片一：外部 skill 目录（顺序 = 同名时的优先级）----
+        card, c = _xhangge_card("外部 skill 目录喵")
+        self.skill_dir_list = QListWidget()
+        self.skill_dir_list.setObjectName("XhSkillDirList")
+        self.skill_dir_list.setFixedHeight(110)
+        c.addWidget(self.skill_dir_list)
+        add_btn = _xhangge_btn("📁 添加目录", "SettingsGhostBtn")
+        add_btn.clicked.connect(self._on_add_skill_dir)
+        up_btn = _xhangge_btn("⬆️ 上移", "SettingsGhostBtn")
+        up_btn.clicked.connect(lambda: self._on_move_skill_dir(-1))
+        down_btn = _xhangge_btn("⬇️ 下移", "SettingsGhostBtn")
+        down_btn.clicked.connect(lambda: self._on_move_skill_dir(1))
+        remove_btn = _xhangge_btn("移除", "SettingsGhostBtn")
+        remove_btn.clicked.connect(self._on_remove_skill_dir)
+        c.addLayout(_xhangge_row(add_btn, up_btn, down_btn, remove_btn, None))
+        c.addWidget(_xhangge_hint(
+            "目录下一层的每个子文件夹放一个 SKILL.md（开头写 name 和 description），"
+            ". 开头的隐藏文件夹不扫。同名时内置的优先，其次按这里的顺序，靠上的生效。"
+            "移除只是不再扫这个目录，不会删你的文件喵。"
+        ))
+        layout.addWidget(card)
+
+        # ---- 卡片二：扫描结果（被同名覆盖的标灰）----
+        card2, c2 = _xhangge_card("能用「/」调用的 skill 喵")
+        self.skill_summary_label = _xhangge_text("")
+        refresh_btn = _xhangge_btn("🔄 重新扫描", "SettingsGhostBtn")
+        refresh_btn.clicked.connect(self._refresh_skill_page)
+        c2.addLayout(_xhangge_row(self.skill_summary_label, None, refresh_btn))
+        self.skill_list = QListWidget()
+        self.skill_list.setObjectName("XhSkillList")
+        self.skill_list.setMinimumHeight(240)
+        c2.addWidget(self.skill_list)
+        layout.addWidget(card2)
+        layout.addStretch(1)
+        return page
+
+    def _skill_dirs(self):
+        """设置里当前的外部 skill 目录列表（副本，改它不会直接动设置）。"""
+        return list(self.xhangge_settings.get("skill_dirs") or [])
+
+    def _refresh_skill_page(self):
+        """重新扫一遍目录，刷新「目录列表」和「skill 列表」两张表。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        self.skill_dir_list.clear()
+        for raw in dirs:
+            if Path(raw).expanduser().is_dir():
+                note = f"{len(xhangge_scan_skill_root(raw))} 个 skill"
+            else:
+                note = "目录不存在"
+            self.skill_dir_list.addItem(f"{raw}  ·  {note}")
+        if dirs:
+            self.skill_dir_list.setCurrentRow(min(max(row, 0), len(dirs) - 1))
+
+        entries = xhangge_list_all_skills(dirs)
+        self.skill_list.clear()
+        for entry in entries:
+            text = f"/{entry.name}  ·  {xhangge_skill_source_label(entry)}"
+            desc = xhangge_skill_short_desc(entry, 80)
+            if desc:
+                text += "\n" + desc
+            if entry.shadowed_by:
+                text += f"\n（同名，已被 {entry.shadowed_by} 覆盖，不生效）"
+            item = QListWidgetItem(text)
+            item.setToolTip(entry.skill_dir or entry.description)
+            if entry.shadowed_by:
+                # 去掉 ItemIsEnabled = 显示成灰色、点不了（和左侧导航的禁用项一个做法）
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+            self.skill_list.addItem(item)
+        shadowed = sum(1 for e in entries if e.shadowed_by)
+        summary = f"共 {len(entries)} 个，生效 {len(entries) - shadowed} 个"
+        if shadowed:
+            summary += f"，被同名覆盖 {shadowed} 个"
+        self.skill_summary_label.setText(summary)
+
+    def _save_skill_dirs(self, dirs, select=None):
+        """目录列表改了：写回设置交给主窗口落盘，再刷新页面。"""
+        self.xhangge_settings["skill_dirs"] = xhangge_clean_skill_dirs(dirs)
+        self._emit_settings()
+        self._refresh_skill_page()
+        if select is not None and 0 <= select < self.skill_dir_list.count():
+            self.skill_dir_list.setCurrentRow(select)
+
+    def _on_add_skill_dir(self):
+        """添加一个外部 skill 目录（加在列表最后 = 优先级最低）。"""
+        path = QFileDialog.getExistingDirectory(
+            self, "选一个放 skill 的文件夹喵（下一层每个子文件夹一个 SKILL.md）", ""
+        )
+        if not path:
+            return  # 用户点了取消
+        dirs = self._skill_dirs()
+        if len(xhangge_clean_skill_dirs(dirs + [path])) == len(xhangge_clean_skill_dirs(dirs)):
+            show_warning_dialog(self, "已经加过啦喵", "这个目录已经在列表里了喵～")
+            return
+        dirs.append(path)
+        self._save_skill_dirs(dirs, select=len(dirs) - 1)
+        if not xhangge_scan_skill_root(path):
+            show_warning_dialog(
+                self, "没找到 skill 喵",
+                "这个目录下一层没有带 SKILL.md 的子文件夹喵。\n"
+                "目录先帮你记下了，放好 skill 之后点「🔄 重新扫描」就能看到。",
+            )
+
+    def _on_move_skill_dir(self, offset):
+        """选中的目录上移 / 下移一格（越靠上，同名时越优先）。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        target = row + offset
+        if row < 0 or row >= len(dirs) or not 0 <= target < len(dirs):
+            return
+        dirs[row], dirs[target] = dirs[target], dirs[row]
+        self._save_skill_dirs(dirs, select=target)
+
+    def _on_remove_skill_dir(self):
+        """移除选中的目录（只是不再扫描，不删文件）。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        if row < 0 or row >= len(dirs):
+            return
+        dirs.pop(row)
+        self._save_skill_dirs(dirs, select=min(row, len(dirs) - 1))
 
     # ========================================================
     # 第 3 页：🔍 搜索设置
@@ -1047,6 +1192,9 @@ class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
         self.sandbox_spin.setValue(int(self.xhangge_settings.get(
             "sandbox_timeout", xhangge_config.XHANGGE_SANDBOX_TIMEOUT
         )))
+
+        # ---- Skill 页：目录列表 + 扫描结果 ----
+        self._refresh_skill_page()
 
         # ---- 搜索页 ----
         engine = self.xhangge_settings.get("search_engine", "ddgs")

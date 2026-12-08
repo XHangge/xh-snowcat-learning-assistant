@@ -892,6 +892,35 @@ QAbstractButton#CapsuleBtn:disabled {{
     color: {muted_fg};
 }}
 
+/* ---- 工具条里的档位 / 协作模式下拉框（和胶囊按钮同款外观） ---- */
+QComboBox#CapsuleCombo {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 2px solid {border};
+    border-radius: 13px;
+    padding: 3px 10px;
+    font-size: 12px;
+}}
+QComboBox#CapsuleCombo:hover {{ border-color: {accent}; }}
+QComboBox#CapsuleCombo:disabled {{ background: {disabled_bg}; color: {muted_fg}; }}
+QComboBox#CapsuleCombo::drop-down {{ border: none; width: 16px; }}
+QComboBox#CapsuleCombo QAbstractItemView {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 1px solid {border};
+    selection-background-color: {border};
+}}
+
+/* ---- 上下文用量（≥50% 提示色，≥75% 强调色） ---- */
+QLabel#ContextUsageLabel {{
+    background: transparent;
+    color: {muted_fg};
+    font-size: 12px;
+    padding: 0 4px;
+}}
+QLabel#ContextUsageLabel[level="mid"] {{ color: {accent_text}; }}
+QLabel#ContextUsageLabel[level="high"] {{ color: {warn_fg}; font-weight: bold; }}
+
 /* ---- Agent 步骤卡片（Agent 干活时显示它正在做什么） ---- */
 QFrame#agentStepCard {{
     background: {card_bg};
@@ -1318,3 +1347,269 @@ THEME_LABELS = [
     ("light", "☀️ 亮色主题喵～"),
     ("dark", "🌙 暗色主题喵～"),
 ]
+
+
+# ============================================================
+# 新增控件：后台任务面板 / 执行轨迹卡片与查看器 / 记忆管理窗
+# （只在这里追加，不改上面任何已有样式；配色沿用设置窗那套调色板）
+# ============================================================
+# 设置窗调色板里没有的几种颜色：运行中（蓝）、失败（红）、代码块底色
+_XHANGGE_NEW_WIDGETS_EXTRA = {
+    "pink": {"info_bg": "#E6F0FF", "info_fg": "#3D6FD1", "err_bg": "#FFE3E6",
+             "err_fg": "#D64555", "code_bg": "#FFF8FB"},
+    "light": {"info_bg": "#E8F1FD", "info_fg": "#2F6BC4", "err_bg": "#FDE8EA",
+              "err_fg": "#C93A4A", "code_bg": "#F7F8FA"},
+    "dark": {"info_bg": "#26354D", "info_fg": "#8DB8FF", "err_bg": "#4A2630",
+             "err_fg": "#FF8C9A", "code_bg": "#2F2736"},
+}
+
+_XHANGGE_NEW_WIDGETS_QSS_TEMPLATE = """
+/* ==================== 新增控件：通用外壳 ==================== */
+QWidget#XhPanelBody {{ background: transparent; }}
+QWidget#XhTabPage {{ background: transparent; }}
+QLabel#XhSectionTitle {{
+    background: transparent;
+    color: {title_fg};
+    font-size: 14px;
+    font-weight: bold;
+}}
+QLabel#XhMutedText {{ background: transparent; color: {muted_fg}; font-size: 12px; }}
+QLabel#XhBodyText {{ background: transparent; color: {body_fg}; font-size: 13px; }}
+QSplitter#XhSplitter {{ background: transparent; }}
+QSplitter#XhSplitter::handle {{ background: transparent; }}
+QSplitter#XhSplitter::handle:hover {{ background: {border}; border-radius: 3px; }}
+
+/* ---- 列表 / 树 / 表格：白卡片 + 圆角描边 ---- */
+QTreeWidget#XhTaskTree, QTreeWidget#XhPlanTree,
+QListWidget#XhTraceRunList, QListWidget#XhTraceTimeline,
+QListWidget#XhMemoryList, QTableWidget#XhMemoryTable {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 2px solid {border};
+    border-radius: 12px;
+    font-size: 12px;
+    outline: none;
+    gridline-color: {border};
+    selection-background-color: {nav_sel_bg};
+    selection-color: {nav_sel_fg};
+}}
+QTreeWidget#XhTaskTree::item, QTreeWidget#XhPlanTree::item,
+QListWidget#XhTraceRunList::item, QListWidget#XhTraceTimeline::item,
+QListWidget#XhMemoryList::item {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 4px 6px;
+    color: {body_fg};
+}}
+QTreeWidget#XhTaskTree::item:hover, QTreeWidget#XhPlanTree::item:hover,
+QListWidget#XhTraceRunList::item:hover, QListWidget#XhTraceTimeline::item:hover {{
+    background: {nav_hover};
+}}
+QTreeWidget#XhTaskTree::item:selected, QTreeWidget#XhPlanTree::item:selected,
+QListWidget#XhTraceRunList::item:selected, QListWidget#XhTraceTimeline::item:selected,
+QTableWidget#XhMemoryTable::item:selected {{
+    background: {nav_sel_bg};
+    color: {nav_sel_fg};
+}}
+QTreeWidget#XhTaskTree QHeaderView::section, QTreeWidget#XhPlanTree QHeaderView::section,
+QTableWidget#XhMemoryTable QHeaderView::section {{
+    background: {nav_bg};
+    color: {title_fg};
+    border: none;
+    border-bottom: 2px solid {border};
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: bold;
+}}
+QTableWidget#XhMemoryTable QTableCornerButton::section {{ background: {nav_bg}; border: none; }}
+
+/* ---- 状态小标签（任务 / 计划步骤共用，按 status 属性换色） ---- */
+QLabel#XhStatusTag {{
+    background: {disabled_bg};
+    color: {muted_fg};
+    border-radius: 9px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: bold;
+}}
+QLabel#XhStatusTag[status="queued"] {{ background: {warn_bg}; color: {warn_fg}; }}
+QLabel#XhStatusTag[status="running"] {{ background: {info_bg}; color: {info_fg}; }}
+QLabel#XhStatusTag[status="done"] {{ background: {ok_bg}; color: {ok_fg}; }}
+QLabel#XhStatusTag[status="failed"] {{ background: {err_bg}; color: {err_fg}; }}
+QLabel#XhStatusTag[status="skipped"] {{ background: {warn_bg}; color: {warn_fg}; }}
+
+/* ---- 计划区：目标 + 版本号 + 重新规划提示 ---- */
+QLabel#XhPlanGoal {{ background: transparent; color: {body_fg}; font-size: 13px; }}
+QLabel#XhPlanVersion {{
+    background: {ghost_hover};
+    color: {accent_text};
+    border-radius: 9px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: bold;
+}}
+QLabel#XhReplanBadge {{
+    background: {warn_bg};
+    color: {warn_fg};
+    border-radius: 9px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: bold;
+}}
+"""
+
+_XHANGGE_NEW_WIDGETS_QSS_TEMPLATE += """
+/* ==================== 执行轨迹卡片（挂在回答气泡下方） ==================== */
+QFrame#XhTraceCard {{
+    background: {card_bg};
+    border: 2px dashed {border_strong};
+    border-radius: 12px;
+}}
+QFrame#XhTraceCard QLabel {{ background: transparent; }}
+QFrame#XhTraceCardBody {{ background: transparent; border: none; }}
+QAbstractButton#XhTraceCardHeader {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: {title_fg};
+    font-size: 12px;
+    font-weight: bold;
+    text-align: left;
+    padding: 4px 6px;
+}}
+QAbstractButton#XhTraceCardHeader:hover {{ background: {ghost_hover}; color: {accent_text}; }}
+QLabel#XhTraceInfo {{ background: transparent; color: {body_fg}; font-size: 12px; }}
+QLabel#XhTraceEventLine {{ background: transparent; color: {body_fg}; font-size: 12px; }}
+QLabel#XhTraceEventError {{ background: transparent; color: {err_fg}; font-size: 12px; }}
+QAbstractButton#XhTraceFoldBtn {{
+    background: transparent;
+    border: none;
+    color: {accent_text};
+    font-size: 12px;
+    text-align: left;
+    padding: 2px 4px;
+}}
+QAbstractButton#XhTraceFoldBtn:hover {{ text-decoration: underline; }}
+QPlainTextEdit#XhTraceReasoning, QPlainTextEdit#XhTraceJson {{
+    background: {code_bg};
+    color: {body_fg};
+    border: 2px dashed {border};
+    border-radius: 10px;
+    padding: 4px;
+    font-size: 12px;
+}}
+QPlainTextEdit#XhTraceJson {{
+    border-style: solid;
+    font-family: "Menlo", "Consolas", "Courier New", monospace;
+}}
+
+/* ---- 轨迹查看器：本会话 / 全部 切换药丸 ---- */
+QAbstractButton#XhScopeBtn {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 2px solid {border};
+    border-radius: 12px;
+    padding: 4px 12px;
+    font-size: 12px;
+}}
+QAbstractButton#XhScopeBtn:hover {{ border-color: {accent}; color: {accent_text}; }}
+QAbstractButton#XhScopeBtn:checked {{
+    background: {accent};
+    color: {on_accent};
+    border-color: {accent};
+    font-weight: bold;
+}}
+QAbstractButton#XhScopeBtn:disabled {{ background: {disabled_bg}; color: {muted_fg}; }}
+
+/* ==================== 记忆管理窗 ==================== */
+QTabWidget#XhMemoryTabs::pane {{ border: none; background: transparent; }}
+QTabWidget#XhMemoryTabs QTabBar::tab {{
+    background: {card_bg};
+    color: {nav_fg};
+    border: 2px solid {border};
+    border-radius: 12px;
+    padding: 6px 14px;
+    margin-right: 6px;
+    margin-bottom: 6px;
+    font-size: 13px;
+}}
+QTabWidget#XhMemoryTabs QTabBar::tab:hover {{ background: {nav_hover}; }}
+QTabWidget#XhMemoryTabs QTabBar::tab:selected {{
+    background: {nav_sel_bg};
+    color: {nav_sel_fg};
+    border-color: {nav_sel_bg};
+    font-weight: bold;
+}}
+QFrame#XhConflictRow {{
+    background: {warn_bg};
+    border: 2px solid {border};
+    border-radius: 10px;
+}}
+QFrame#XhConflictRow QLabel {{ background: transparent; color: {warn_fg}; font-size: 12px; }}
+"""
+_XHANGGE_NEW_WIDGETS_QSS_TEMPLATE += """
+/* ==================== 🧩 Skill：「/」提示框 + 挂载标签 + 设置页列表 ==================== */
+QFrame#XhSkillPopup {{
+    background: {card_bg};
+    border: 2px solid {accent};
+    border-radius: 12px;
+}}
+QListWidget#XhSkillPopupList {{
+    background: transparent;
+    color: {body_fg};
+    border: none;
+    font-size: 12px;
+    outline: none;
+}}
+QListWidget#XhSkillPopupList::item, QListWidget#XhSkillDirList::item,
+QListWidget#XhSkillList::item {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: {body_fg};
+}}
+QListWidget#XhSkillPopupList::item:hover, QListWidget#XhSkillDirList::item:hover,
+QListWidget#XhSkillList::item:hover {{
+    background: {nav_hover};
+}}
+QListWidget#XhSkillPopupList::item:selected, QListWidget#XhSkillDirList::item:selected,
+QListWidget#XhSkillList::item:selected {{
+    background: {nav_sel_bg};
+    color: {nav_sel_fg};
+}}
+QListWidget#XhSkillDirList, QListWidget#XhSkillList {{
+    background: {card_bg};
+    color: {body_fg};
+    border: 2px solid {border};
+    border-radius: 12px;
+    font-size: 12px;
+    outline: none;
+}}
+QListWidget#XhSkillList::item:disabled {{ color: {muted_fg}; }}
+QAbstractButton#XhSkillTag {{
+    background: {ghost_hover};
+    color: {accent_text};
+    border: 2px solid {accent};
+    border-radius: 13px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: bold;
+}}
+QAbstractButton#XhSkillTag:hover {{ background: {card_bg}; }}
+QAbstractButton#XhSkillTag:disabled {{ background: {disabled_bg}; color: {muted_fg}; border-color: {border}; }}
+"""
+
+
+def _xhangge_new_widgets_qss(theme_key: str) -> str:
+    """新增控件的样式：设置窗调色板 + 几种额外状态色，填进上面的模板。"""
+    palette = dict(_XHANGGE_SETTINGS_PALETTES[theme_key])
+    palette.update(_XHANGGE_NEW_WIDGETS_EXTRA[theme_key])
+    return _XHANGGE_NEW_WIDGETS_QSS_TEMPLATE.format(**palette)
+
+
+# 追加到三套主题的末尾（QSS 后写的生效，且这些 objectName 都是新起的，不会盖住旧样式）
+for _xhangge_theme_key in tuple(XHANGGE_THEMES):
+    XHANGGE_THEMES[_xhangge_theme_key] += _xhangge_new_widgets_qss(_xhangge_theme_key)
+del _xhangge_theme_key

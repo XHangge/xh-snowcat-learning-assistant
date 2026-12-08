@@ -79,6 +79,28 @@ class XhanggeSessionState:
     - 绑定了哪几个知识库
     """
     session_id: int
-    chat_mode: str = "chat"           # chat / agent
+    chat_mode: str = "chat"           # chat / agent / snowcoding
     rag_enabled: bool = False         # 检索开关
     kb_ids: List[int] = field(default_factory=list)  # 绑定的知识库 id 列表（最多 3 个）
+    memory_enabled: bool = False      # 记忆开关：开启时回答前检索并注入记忆
+    agent_tier: str = "low"           # Agent 档位上限：low / high / max
+    active_skill: str = ""            # 本会话挂着的 skill 名（空 = 没挂）
+
+
+@dataclass
+class XhanggeSkillEntry:
+    """「/」能调用的一个 skill（内置的或外部目录里的）
+
+    source 三种取值：
+    - learning   学习文档 4 档，走原来的生成流程（一次性，不挂会话）
+    - snowcoding snowcoding 的技术栈脚手架（snowcoding/skills/*/SKILL.md）
+    - external   用户在设置里添加的目录下的 skill
+    """
+    name: str                         # 调用名，也就是 / 后面那串，例如 query-api-collector
+    description: str                  # SKILL.md 里的 description（学习文档是菜单文字）
+    source: str                       # learning / snowcoding / external
+    aliases: tuple = ()               # 别名（学习文档 4 档的中文名）
+    learning_key: str = ""            # 学习文档的技能标识 doc / qa_shallow ...（其余为空）
+    skill_dir: str = ""               # SKILL.md 所在文件夹的绝对路径（学习文档为空）
+    root_dir: str = ""                # 外部 skill 来自哪个根目录（设置页显示用）
+    shadowed_by: str = ""             # 同名被谁覆盖了（空 = 生效）

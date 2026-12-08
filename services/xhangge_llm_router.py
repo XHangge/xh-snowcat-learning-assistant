@@ -107,6 +107,8 @@ def _xhangge_build_llm(active_cfg, local_model, streaming=True, temperature=0.7)
             # temperature 控制"随机性"：值越大回答越天马行空。
             # 聊天 0.7 兼顾准确和活泼；Agent 任务传 0，稳定调工具。
             temperature=temperature,
+            # 显式设置上下文窗口：上下文用量显示以它为分母，不依赖 Ollama 默认值。
+            num_ctx=xhangge_config.XHANGGE_NUM_CTX,
         )
     # ---- 情况二：用在线 API ----
     # 用 ChatOpenAI 而不是各家自己的 SDK，是因为
@@ -121,6 +123,13 @@ def _xhangge_build_llm(active_cfg, local_model, streaming=True, temperature=0.7)
         temperature=temperature,
         streaming=streaming,
     )
+
+
+def xhangge_get_context_window(db):
+    """当前后端的上下文窗口（token）：本地用 XHANGGE_NUM_CTX，在线用配置的默认值。"""
+    if db.xhangge_get_active_model_config() is None:
+        return xhangge_config.XHANGGE_NUM_CTX
+    return xhangge_config.XHANGGE_ONLINE_CONTEXT_WINDOW
 
 
 def xhangge_reload_llm():

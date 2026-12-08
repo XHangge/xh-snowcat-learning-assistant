@@ -119,6 +119,9 @@ class XhanggeResizeHelper(QObject):
     def eventFilter(self, watched, event):
         # 窗口可能已经在程序退出时被销毁（C++ 对象没了），
         # 这里兜住，避免退出时打一堆 RuntimeError。
+        # 对话框被回收时 Python 包装对象的属性可能先清空，C++ 过滤器还在：直接放行。
+        if "_window" not in self.__dict__:
+            return False
         try:
             if (
                 self._window.isMaximized()

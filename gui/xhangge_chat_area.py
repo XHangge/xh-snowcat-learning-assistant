@@ -14,9 +14,10 @@ chat_area —— 聊天区（软件的正中心）
   用户的气泡用 QLabel 显示纯文本就够了。
 """
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -36,6 +37,7 @@ from gui.xhangge_avatars import (
     xhangge_paw_cursor,
     xhangge_user_label,
 )
+from gui.xhangge_skill_popup import XhanggeSkillPopup
 from services.xhangge_skill_service import XHANGGE_SKILL_MENU
 
 # 雪花喵回答前显示的"思考中"提示文字（Markdown 斜体语法）
@@ -91,18 +93,26 @@ class XhanggeInputEdit(QTextEdit):
 
     # 按下回车时发出的信号（输入框自己不发送消息，交给外层处理）
     enter_pressed = Signal()
+    # 输入框失去焦点（聊天区据此收起「/」提示框）
+    focus_lost = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         # 打字时显示粉色 I 型光标（QTextEdit 的编辑区是 viewport）
         self.viewport().setCursor(xhangge_ibeam_cursor())
+        # 按键拦截：「/」提示框开着时，↑↓ / 回车 / Tab / Esc 先交给它处理。
+        # 由聊天区设置成一个函数，返回 True 表示这个键已经被用掉了。
+        self.key_interceptor = None
 
     def keyPressEvent(self, event: QKeyEvent):
         """重写按键处理：这段在判断"按下的是哪个键"。
 
+        - 「/」提示框开着时，先让它处理 ↑↓ / 回车 / Tab / Esc
         - 普通回车（没按住 Shift）→ 发出 enter_pressed 信号（= 想发送）
         - Shift + 回车 → 正常换行（调用父类的默认处理）
         """
+        if self.key_interceptor is not None and self.key_interceptor(event):
+            return
         is_enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
         shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if is_enter and not shift_held:
@@ -110,6 +120,10 @@ class XhanggeInputEdit(QTextEdit):
             return  # 不再交给父类处理（父类会把它当成换行）
         # 其它按键（包括 Shift+回车）走默认行为
         super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.focus_lost.emit()
 
 
 class XhanggeMarkdownBubble(QTextBrowser):
@@ -168,6 +182,12 @@ class XhanggeChatArea(QWidget):
     export_requested = Signal(str)
     # 用户切换了 Chat / Agent 模式（参数："chat" 或 "agent"）
     mode_switched = Signal(str)
+    memory_toggled = Signal(bool)          # 记忆开关被点
+    tier_changed = Signal(str)             # Agent 档位上限变化
+    collab_changed = Signal(str)           # 协作模式变化
+    tasks_requested = Signal()             # 打开后台任务面板
+    trace_viewer_requested = Signal(str)   # 打开轨迹查看器（参数：run_id，可空）
+    skill_unmount_requested = Signal()     # 点了「🧩 xxx ✕」标签：卸下本会话挂着的 skill
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -183,6 +203,8 @@ class XhanggeChatArea(QWidget):
         # 正在流式输出中的气泡（回答完成后清空）
         self._active_bubble = None
         self._active_frame = None
+        self._last_assistant_frame = None   # 最近一条回答的气泡框（挂轨迹卡片用）
+        self._answer_frames = {}            # 消息 id -> 气泡框
         # 当前流式回答已累积的文字
         self._accumulated = ""
         # 所有气泡框，窗口改变大小时统一调整最大宽度
@@ -231,6 +253,7 @@ class XhanggeChatArea(QWidget):
         # 为什么不放进输入栏那一行：输入框要占满宽度，按钮挤在一起会很小。
         # 独立一整行，按钮想加几个加几个。
         root.addWidget(self._build_tool_bar())
+        self._refresh_toolbar()
 
         # ---- 下：输入栏（输入框 + 发送按钮） ----
         input_bar = QWidget()
@@ -261,6 +284,16 @@ class XhanggeChatArea(QWidget):
         input_layout.addWidget(self.send_btn)
         root.addWidget(input_bar)
 
+        # ---- 「/」skill 提示框：浮在输入框上方的子控件（不抢输入框的焦点）----
+        # skill_provider 由主窗口注入：provider(已打的前缀) -> 候选 skill 列表。
+        # 聊天区只管显示和按键，不碰数据库和 skill 清单。
+        self.skill_provider = None
+        self._skill_popup = XhanggeSkillPopup(self)
+        self._skill_popup.skill_chosen.connect(self._complete_skill)
+        self.input_edit.textChanged.connect(self._on_input_text_changed)
+        self.input_edit.key_interceptor = self._on_input_key
+        self.input_edit.focus_lost.connect(self._skill_popup.hide)
+
         # 显示欢迎语（第一次打开时聊天区中间的可爱提示）
         self._welcome_label = None
         self._show_welcome()
@@ -289,6 +322,45 @@ class XhanggeChatArea(QWidget):
         self.mode_btn.toggled.connect(self._on_mode_toggled)
         layout.addWidget(self.mode_btn)
 
+        # ---- 记忆开关（紧跟 Agent）：开着才在回答前检索并注入记忆；关着仍后台记录 ----
+        self.memory_btn = QPushButton("🧠 记忆喵")
+        self.memory_btn.setObjectName("CapsuleBtn")
+        self.memory_btn.setCursor(xhangge_hand_cursor())
+        self.memory_btn.setCheckable(True)
+        self.memory_btn.setToolTip(
+            "开着 = 每条提问先判断要不要翻记忆，需要就把相关记忆带给雪花喵\n"
+            "关着 = 不读记忆，但雪花喵仍会在后台悄悄记下这次对话喵"
+        )
+        self.memory_btn.toggled.connect(self._on_memory_toggled)
+        layout.addWidget(self.memory_btn)
+
+        # ---- Agent 档位上限（low / high / max）与协作模式 ----
+        self.tier_combo = QComboBox()
+        self.tier_combo.setObjectName("CapsuleCombo")
+        self.tier_combo.setCursor(xhangge_hand_cursor())
+        for key, label in (("low", "⚡ low"), ("high", "🚀 high"), ("max", "🔥 max")):
+            self.tier_combo.addItem(label, key)
+        self.tier_combo.setToolTip(
+            "Agent / snowcoding 的档位上限：\n"
+            "low：单 agent，简单循环或固定流程\n"
+            "high：+ 先规划再执行、可并行步骤，复杂任务可多 agent\n"
+            "max：+ 关键步骤自我评估，多数复杂任务多 agent 协作（建议用在线模型）"
+        )
+        self.tier_combo.currentIndexChanged.connect(self._on_tier_combo_changed)
+        layout.addWidget(self.tier_combo)
+
+        self.collab_combo = QComboBox()
+        self.collab_combo.setObjectName("CapsuleCombo")
+        self.collab_combo.setCursor(xhangge_hand_cursor())
+        for key, label in (("auto", "🧭 自动协作"), ("linear", "➡️ 线性"),
+                           ("parallel", "🔀 并行"), ("dynamic", "🎯 动态派发")):
+            self.collab_combo.addItem(label, key)
+        self.collab_combo.setToolTip("多 agent 协作模式：默认由路由自动选择喵")
+        self.collab_combo.currentIndexChanged.connect(
+            lambda _i: self.collab_changed.emit(self.collab_combo.currentData())
+        )
+        layout.addWidget(self.collab_combo)
+
         # ---- 学习文档技能按钮 ----
         self.skill_btn = QPushButton("📖 学习文档喵")
         self.skill_btn.setObjectName("CapsuleBtn")
@@ -299,38 +371,260 @@ class XhanggeChatArea(QWidget):
         self.skill_btn.clicked.connect(self._show_skill_menu)
         layout.addWidget(self.skill_btn)
 
+        # ---- snowcoding 实践式代码教学开关（和 Agent 互斥）----
+        self.snow_btn = QPushButton("💻 snowcoding 喵")
+        self.snow_btn.setObjectName("CapsuleBtn")
+        self.snow_btn.setCursor(xhangge_hand_cursor())
+        self.snow_btn.setCheckable(True)
+        self.snow_btn.setToolTip(
+            "开着 = 💻 实践式代码教学：选个项目目录，按章学编程，\n"
+            "边讲边写、生成挖空练习、读你的代码批改喵"
+        )
+        self.snow_btn.toggled.connect(self._on_snow_toggled)
+        layout.addWidget(self.snow_btn)
+
+        # ---- 本会话挂着的 skill（「/名字」调用后出现；点一下卸下）----
+        self.skill_tag_btn = QPushButton("")
+        self.skill_tag_btn.setObjectName("XhSkillTag")
+        self.skill_tag_btn.setCursor(xhangge_hand_cursor())
+        self.skill_tag_btn.clicked.connect(self.skill_unmount_requested.emit)
+        self.skill_tag_btn.hide()
+        self._active_skill_name = ""
+        layout.addWidget(self.skill_tag_btn)
+
         layout.addStretch(1)  # 弹簧：按钮靠左，右边留白
+
+        # ---- 右侧：上下文用量 + 后台任务 + 执行轨迹（图标按钮，省地方）----
+        self.context_label = QLabel("上下文 —")
+        self.context_label.setObjectName("ContextUsageLabel")
+        self.context_label.setToolTip("本轮发给模型的上下文用量（≈ 为估算值）喵")
+        layout.addWidget(self.context_label)
+
+        self.tasks_btn = QPushButton("🗂")
+        self.tasks_btn.setObjectName("CapsuleBtn")
+        self.tasks_btn.setCursor(xhangge_hand_cursor())
+        self.tasks_btn.setToolTip("后台任务与当前执行计划喵")
+        self.tasks_btn.clicked.connect(self.tasks_requested.emit)
+        layout.addWidget(self.tasks_btn)
+
+        self.trace_btn = QPushButton("🧾")
+        self.trace_btn.setObjectName("CapsuleBtn")
+        self.trace_btn.setCursor(xhangge_hand_cursor())
+        self.trace_btn.setToolTip("执行轨迹与思维链：查看、搜索、导出喵")
+        self.trace_btn.clicked.connect(lambda: self.trace_viewer_requested.emit(""))
+        layout.addWidget(self.trace_btn)
+        self._tool_bar = bar
+        self._toolbar_compact = False
+        self._context_usage = None
         return bar
 
     # ============================================================
-    # Chat / Agent 模式开关
+    # 工具条文字与显隐（窄窗口时自动切成图标，避免按钮被挤到截断）
+    # ============================================================
+    _TOOLBAR_TEXTS = {
+        # 按钮: (完整, 简短, 图标) 三档，每档 (关, 开)；空间不够时逐档收紧
+        "mode": (("🤖 Agent 喵", "🤖 Agent 喵 · 已开启"), ("🤖 Agent 喵", "🤖 Agent ✓"), ("🤖", "🤖 ✓")),
+        "memory": (("🧠 记忆喵", "🧠 记忆喵 · 已开启"), ("🧠 记忆喵", "🧠 记忆 ✓"), ("🧠", "🧠 ✓")),
+        "skill": (("📖 学习文档喵", "📖 学习文档喵"), ("📖 学习文档", "📖 学习文档"), ("📖", "📖")),
+        "snow": (("💻 snowcoding 喵", "💻 snowcoding 喵 · 已开启"), ("💻 coding", "💻 coding ✓"), ("💻", "💻 ✓")),
+    }
+
+    def _toolbar_buttons(self):
+        return {"mode": self.mode_btn, "memory": self.memory_btn,
+                "skill": self.skill_btn, "snow": self.snow_btn}
+
+    def _toolbar_needed_width(self, level):
+        """估算某一档文字下工具条需要的宽度（按钮文字宽 + 内边距 + 间距）。"""
+        count = 0
+        total = 0
+        for key, btn in self._toolbar_buttons().items():
+            text = self._TOOLBAR_TEXTS[key][level][1 if btn.isChecked() else 0]
+            total += btn.fontMetrics().horizontalAdvance(text) + 30
+            count += 1
+        for combo in (self.tier_combo, self.collab_combo):
+            if not combo.isHidden():
+                total += combo.sizeHint().width()
+                count += 1
+        if not self.skill_tag_btn.isHidden():
+            total += self.skill_tag_btn.fontMetrics().horizontalAdvance(
+                self._skill_tag_text(level)) + 30
+            count += 1
+        total += self.context_label.fontMetrics().horizontalAdvance(
+            self._context_text(level >= 2)) + 8
+        total += 2 * (self.tasks_btn.sizeHint().width())
+        return total + 8 * (count + 3) + 32
+
+    def _skill_tag_text(self, level):
+        """skill 标签三档文字：完整名字（最长 24 字）/ 短名字（14 字）/ 只剩图标。"""
+        name = self._active_skill_name
+        if level >= 2:
+            return "🧩 ✕"
+        limit = 24 if level == 0 else 14
+        if len(name) > limit:
+            name = name[:limit - 1] + "…"
+        return f"🧩 {name} ✕"
+
+    def _context_text(self, compact):
+        usage = self._context_usage
+        if not usage:
+            return "—" if compact else "上下文 —"
+        used = int(usage.get("used", 0))
+        window = int(usage.get("window", 0)) or 1
+        ratio = float(usage.get("ratio", used / window))
+        approx = "≈" if usage.get("estimated", True) else ""
+        return f"{approx}{ratio * 100:.0f}%" if compact else f"上下文 {approx}{ratio * 100:.0f}%"
+
+    def _refresh_toolbar(self):
+        """按当前开关状态刷新按钮文字、档位下拉显隐，并按可用宽度选最宽松的一档文字。"""
+        agentic = self.mode_btn.isChecked() or self.snow_btn.isChecked()
+        # 档位只对 Agent / snowcoding 有意义；协作模式只在 high / max 才会用到多 agent
+        self.tier_combo.setVisible(agentic)
+        self.collab_combo.setVisible(agentic and self.tier_combo.currentData() in ("high", "max"))
+        available = self._tool_bar.width() if self._tool_bar.width() > 0 else self.width()
+        level = 2
+        for candidate in (0, 1):
+            if self._toolbar_needed_width(candidate) <= available:
+                level = candidate
+                break
+        compact = level >= 2
+        self._toolbar_compact = compact
+        for key, btn in self._toolbar_buttons().items():
+            btn.setText(self._TOOLBAR_TEXTS[key][level][1 if btn.isChecked() else 0])
+        self.skill_tag_btn.setText(self._skill_tag_text(level))
+        self.context_label.setText(self._context_text(compact))
+
+
+    # ============================================================
+    # Chat / Agent / snowcoding 模式开关（三者互斥）
     # ============================================================
     def _on_mode_toggled(self, checked):
-        """模式按钮被点了一下：换文字 + 通知外面（主窗口会存进数据库）。"""
-        # Agent 按下时换个配色感：文字变成「工作中」的样子
-        self.mode_btn.setText("🤖 Agent 喵 · 已开启" if checked else "🤖 Agent 喵")
+        """Agent 按钮被点：换文字 + 通知外面。开 Agent 时自动关 snowcoding。"""
+        if checked and self.snow_btn.isChecked():
+            self.snow_btn.blockSignals(True)
+            self.snow_btn.setChecked(False)
+            self.snow_btn.blockSignals(False)
+        self._refresh_toolbar()
         self.mode_switched.emit("agent" if checked else "chat")
+
+    def _on_snow_toggled(self, checked):
+        """snowcoding 按钮被点：开 snowcoding 时自动关 Agent。"""
+        if checked and self.mode_btn.isChecked():
+            self.mode_btn.blockSignals(True)
+            self.mode_btn.setChecked(False)
+            self.mode_btn.blockSignals(False)
+        self._refresh_toolbar()
+        self.mode_switched.emit("snowcoding" if checked else "chat")
 
     def set_mode(self, mode_key):
         """把模式按钮设成某个状态（切换会话时恢复它上次的模式用）。
 
+        三模式互斥：chat / agent / snowcoding。
         blockSignals：恢复界面状态不该触发"用户切换了模式"的信号，
         不然一切会话就把数据库里存的模式改没了。
         """
         self.mode_btn.blockSignals(True)
+        self.snow_btn.blockSignals(True)
         self.mode_btn.setChecked(mode_key == "agent")
-        self.mode_btn.setText(
-            "🤖 Agent 喵 · 已开启" if mode_key == "agent" else "🤖 Agent 喵"
-        )
+        self.snow_btn.setChecked(mode_key == "snowcoding")
         self.mode_btn.blockSignals(False)
+        self.snow_btn.blockSignals(False)
+        self._refresh_toolbar()
 
     def set_mode_btn_enabled(self, enabled):
-        """单独控制「Agent 喵」按钮能不能点。
+        """单独控制「Agent 喵」「snowcoding 喵」按钮能不能点。
 
-        Agent 运行期间要能再点它一下来停止任务，所以这里给主窗口
-        一个单独的开关，别被 set_streaming() 里"生成中禁用按钮"的逻辑带走。
+        Agent / snowcoding 运行期间要能再点它一下来停止任务，所以这里给
+        主窗口一个单独的开关，别被 set_streaming() 里"生成中禁用按钮"的逻辑带走。
         """
         self.mode_btn.setEnabled(enabled)
+        self.snow_btn.setEnabled(enabled)
+
+    # ============================================================
+    # 记忆开关 / 档位 / 协作模式 / 上下文用量
+    # ============================================================
+    def _on_memory_toggled(self, checked):
+        self._refresh_toolbar()
+        self.memory_toggled.emit(bool(checked))
+
+    def set_memory_enabled(self, enabled):
+        """恢复记忆开关状态（切换会话时用，不触发信号）。"""
+        self.memory_btn.blockSignals(True)
+        self.memory_btn.setChecked(bool(enabled))
+        self.memory_btn.blockSignals(False)
+        self._refresh_toolbar()
+
+    def _on_tier_combo_changed(self, _index):
+        self._refresh_toolbar()
+        self.tier_changed.emit(self.tier_combo.currentData())
+
+    def set_tier(self, tier):
+        """恢复档位上限（不触发信号）。"""
+        index = self.tier_combo.findData(tier)
+        self.tier_combo.blockSignals(True)
+        self.tier_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.tier_combo.blockSignals(False)
+        self._refresh_toolbar()
+
+    def set_collab_mode(self, mode):
+        """恢复协作模式（不触发信号）。"""
+        index = self.collab_combo.findData(mode)
+        self.collab_combo.blockSignals(True)
+        self.collab_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.collab_combo.blockSignals(False)
+
+    def set_context_usage(self, usage):
+        """刷新上下文用量。usage = {used, window, ratio, estimated, parts}；None 清空。"""
+        self._context_usage = usage or None
+        self.context_label.setText(self._context_text(self._toolbar_compact))
+        if not usage:
+            self.context_label.setToolTip("本轮发给模型的上下文用量（≈ 为估算值）喵")
+            self.context_label.setProperty("level", "normal")
+        else:
+            used = int(usage.get("used", 0))
+            window = int(usage.get("window", 0)) or 1
+            ratio = float(usage.get("ratio", used / window))
+            approx = "≈" if usage.get("estimated", True) else ""
+
+            def k(n):
+                return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+            names = {"system": "系统提示", "history": "历史对话", "memory": "记忆",
+                     "rag": "知识库", "question": "本轮问题"}
+            lines = [f"{names.get(key, key)}：{value}" for key, value
+                     in (usage.get("parts") or {}).items()]
+            tip = f"上下文 {approx}{k(used)} / {k(window)} token\n"
+            tip += "各部分占用：\n" + "\n".join(lines) if lines else ""
+            if ratio >= 0.75:
+                tip += "\n已超过 75%：雪花喵在后台压缩上下文并整理长期记忆喵"
+            self.context_label.setToolTip(tip or "本轮发给模型的上下文用量喵")
+            level = "high" if ratio >= 0.75 else ("mid" if ratio >= 0.5 else "normal")
+            self.context_label.setProperty("level", level)
+        self.context_label.style().unpolish(self.context_label)
+        self.context_label.style().polish(self.context_label)
+
+    # ============================================================
+    # 执行轨迹卡片：挂在回答气泡下方
+    # ============================================================
+    def attach_to_current_answer(self, widget):
+        """把控件挂到最近一条（正在生成或刚结束的）回答气泡的正文下面。"""
+        frame = self._last_assistant_frame
+        if frame is None or widget is None:
+            return False
+        frame.layout().addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft)
+        return True
+
+    def attach_to_message(self, message_id, widget):
+        """把控件挂到历史里某条回答（按消息 id）下面；找不到返回 False。"""
+        frame = self._answer_frames.get(message_id)
+        if frame is None or widget is None:
+            return False
+        frame.layout().addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft)
+        return True
+
+    def bind_last_answer_to_message(self, message_id):
+        """回答落库拿到 id 后调用，之后可按 id 定位这条回答。"""
+        if self._last_assistant_frame is not None and message_id is not None:
+            self._answer_frames[message_id] = self._last_assistant_frame
 
     # ============================================================
     # Agent 步骤卡片（Agent 干活时显示"它正在做什么"）
@@ -401,6 +695,90 @@ class XhanggeChatArea(QWidget):
         )
 
     # ============================================================
+    # 「/」调用 skill：提示框 + 挂载标签
+    # ============================================================
+    def _skill_prefix(self):
+        """输入框开头是「/」、而且还在打名字（没打空格）时，返回已打的前缀；否则 None。"""
+        text = self.input_edit.toPlainText()
+        if not text.startswith("/"):
+            return None
+        prefix = text[1:]
+        if any(ch.isspace() for ch in prefix):
+            return None
+        return prefix
+
+    def _on_input_text_changed(self):
+        """输入框内容变了：在打「/名字」就弹出 / 刷新提示框，否则收起。"""
+        prefix = self._skill_prefix()
+        entries = []
+        if prefix is not None and self.skill_provider is not None:
+            try:
+                entries = self.skill_provider(prefix)
+            except Exception:
+                entries = []  # 清单读坏了也不能影响打字
+        if self._skill_popup.set_entries(entries):
+            self._position_skill_popup()
+            self._skill_popup.show()
+            self._skill_popup.raise_()
+        else:
+            self._skill_popup.hide()
+
+    def _position_skill_popup(self):
+        """把提示框摆在输入框正上方，左边和输入框对齐。"""
+        edit_pos = self.input_edit.mapTo(self, QPoint(0, 0))
+        height = self._skill_popup.preferred_height()
+        width = max(260, min(self.input_edit.width(), 560))
+        self._skill_popup.setGeometry(
+            edit_pos.x(), max(0, edit_pos.y() - height - 6), width, height
+        )
+
+    def _on_input_key(self, event):
+        """输入框的按键先给提示框看：开着时 ↑↓ 选择、回车 / Tab 补全、Esc 收起。"""
+        popup = self._skill_popup
+        if not popup.isVisible():
+            return False
+        key = event.key()
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            popup.move_selection(-1 if key == Qt.Key.Key_Up else 1)
+            return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            name = popup.current_name()
+            if name:
+                self._complete_skill(name)
+            else:
+                popup.hide()
+            return True
+        if key == Qt.Key.Key_Escape:
+            popup.hide()
+            return True
+        return False
+
+    def _complete_skill(self, name):
+        """补全：把输入框里的「/前缀」换成「/完整名字 」，光标放到最后接着打。"""
+        self._skill_popup.hide()
+        # 走到这里时输入框里只有「/前缀」（有空格就不会弹框），整段替换就行
+        self.input_edit.setPlainText(f"/{name} ")
+        cursor = self.input_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.input_edit.setTextCursor(cursor)
+        self.input_edit.setFocus()
+
+    def set_active_skill(self, name, description=""):
+        """显示 / 隐藏工具条上的「🧩 skill名 ✕」标签（name 为空 = 本会话没挂 skill）。"""
+        self._active_skill_name = (name or "").strip()
+        self.skill_tag_btn.setVisible(bool(self._active_skill_name))
+        if self._active_skill_name:
+            tip = f"本会话挂着 skill「/{self._active_skill_name}」，后面每条消息都会带着它的说明喵"
+            if description:
+                tip += "\n" + description[:300]
+            self.skill_tag_btn.setToolTip(tip + "\n点一下卸下")
+        self._refresh_toolbar()
+
+    def active_skill_name(self):
+        """工具条上当前显示的 skill 名（没挂返回空字符串）。"""
+        return self._active_skill_name
+
+    # ============================================================
     # 发送 / 停止 相关
     # ============================================================
     def _on_send_clicked(self):
@@ -438,6 +816,10 @@ class XhanggeChatArea(QWidget):
         # 又叠加启动一次文档生成 / 切到 Agent，状态会乱套
         self.skill_btn.setEnabled(not streaming)
         self.mode_btn.setEnabled(not streaming)
+        self.snow_btn.setEnabled(not streaming)
+        self.tier_combo.setEnabled(not streaming)
+        self.collab_combo.setEnabled(not streaming)
+        self.skill_tag_btn.setEnabled(not streaming)
         # 手动刷新样式（改 property 后 Qt 不会自动重算 QSS，要"擦一遍再画一遍"）
         self.send_btn.style().unpolish(self.send_btn)
         self.send_btn.style().polish(self.send_btn)
@@ -458,7 +840,8 @@ class XhanggeChatArea(QWidget):
             "（点下方「🤖 Agent 喵」可以让我自己动手干活：\n"
             "查资料、翻知识库、改文件、跑命令喵 🐾）\n"
             "（聊完之后，点「📖 学习文档喵」\n"
-            "可以把聊过的内容变成文档或问答集复习喵 ✍️）"
+            "可以把聊过的内容变成文档或问答集复习喵 ✍️）\n"
+            "（输入框开头打「/」可以调用 skill 喵 🧩）"
         )
         self._welcome_label.setObjectName("WelcomeLabel")
         self._welcome_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -581,10 +964,17 @@ class XhanggeChatArea(QWidget):
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(8)
         row_layout.addWidget(self._make_avatar("assistant"))
-        row_layout.addWidget(bubble_frame)
+        # 气泡外再包一列：轨迹卡片等附件挂在气泡下方，不受气泡宽度限制
+        column = QWidget()
+        column_layout = QVBoxLayout(column)
+        column_layout.setContentsMargins(0, 0, 0, 0)
+        column_layout.setSpacing(4)
+        column_layout.addWidget(bubble_frame)
+        row_layout.addWidget(column)
         row_layout.addStretch(1)
 
         self._active_frame = bubble_frame
+        self._last_assistant_frame = column
         self._bubble_frames.append((bubble_frame, self._active_bubble, True))
         self._insert_row(row)
         self._apply_bubble_max_width()
@@ -604,6 +994,13 @@ class XhanggeChatArea(QWidget):
             self._active_frame.setFixedWidth(
                 self._bubble_width(self._active_bubble, True)
             )
+
+    def replace_active_text(self, text):
+        """用整段文字替换正在生成的回答（如还原脱敏占位符）。"""
+        if self._active_bubble is None:
+            return
+        self._accumulated = text
+        self._active_bubble.set_markdown_text(text)
 
     def finish_assistant_message(self, exportable=False):
         """一条回答完成：做收尾清理。
@@ -686,6 +1083,7 @@ class XhanggeChatArea(QWidget):
                 self.finish_assistant_message(
                     exportable=bool(msg.get("xhangge_is_skill"))
                 )
+                self.bind_last_answer_to_message(msg.get("id"))
 
     def clear_chat(self):
         """清空聊天区所有消息，恢复欢迎语。"""
@@ -698,6 +1096,8 @@ class XhanggeChatArea(QWidget):
         self._bubble_frames = []
         self._active_bubble = None
         self._active_frame = None
+        self._last_assistant_frame = None
+        self._answer_frames = {}
         self._accumulated = ""
         self._steps_label = None
         self._steps_lines = []
@@ -737,6 +1137,10 @@ class XhanggeChatArea(QWidget):
             frame.setFixedWidth(self._bubble_width(bubble, is_markdown))
 
     def resizeEvent(self, event):
-        """窗口大小变化时，重新计算所有气泡的最大宽度。"""
+        """窗口大小变化时，重新计算所有气泡的最大宽度，并按宽度调整工具条文字。"""
         super().resizeEvent(event)
         self._apply_bubble_max_width()
+        self._refresh_toolbar()
+        popup = getattr(self, "_skill_popup", None)
+        if popup is not None and popup.isVisible():
+            self._position_skill_popup()

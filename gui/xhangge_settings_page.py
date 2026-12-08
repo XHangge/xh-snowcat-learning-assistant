@@ -27,9 +27,13 @@ xhangge_settings_page —— ⚙️ 设置窗口
 - 要读写配置 → 交给 models/xhangge_db.py 和 config/xhangge_settings.py
 """
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -59,16 +63,25 @@ from gui.xhangge_avatars import (
 )
 from gui.xhangge_cute_progress import XhanggeCuteProgress
 from gui.xhangge_dialogs import show_confirm_dialog, show_ok_dialog, show_warning_dialog
+from gui.xhangge_memory_page import XhanggeMemoryDialog
 from gui.xhangge_resize import XhanggeResizeHelper
 from gui.xhangge_themes import THEME_LABELS
 from services.xhangge_ollama_deploy import (
     XhanggeLocalStatusWorker,
-    XhanggeModelDownloadWorker,
+    XhanggeOllamaPullWorker,
     XhanggeOllamaInstallWorker,
     XhanggeOnlineTestWorker,
     xhangge_detect_ollama,
     xhangge_get_cached_status,
     xhangge_is_model_installed,
+    xhangge_model_name_matches,
+)
+from services.xhangge_skill_registry import (
+    xhangge_clean_skill_dirs,
+    xhangge_list_all_skills,
+    xhangge_scan_skill_root,
+    xhangge_skill_short_desc,
+    xhangge_skill_source_label,
 )
 
 
@@ -149,7 +162,10 @@ def _xhangge_row(*widgets):
 # ============================================================
 # 设置窗口本体
 # ============================================================
-class XhanggeSettingsDialog(QDialog):
+from services.xhangge_worker_lifecycle import XhanggeWorkerOwner
+
+
+class XhanggeSettingsDialog(XhanggeWorkerOwner, QDialog):
     """设置窗口。
 
     对外发两个信号（主窗口接住它们）：
@@ -278,7 +294,10 @@ class XhanggeSettingsDialog(QDialog):
         nav_items = [
             ("🧠 模型喵", True),
             ("🤖 Agent 喵", True),
+            ("🧩 Skill 喵", True),
             ("🔍 搜索喵", True),
+            ("🧩 高级喵", True),
+            ("🧠 记忆喵", True),
             ("🎨 外观喵", True),
             ("👤 我的信息喵", True),
             ("ℹ️ 关于喵", True),
@@ -309,10 +328,13 @@ class XhanggeSettingsDialog(QDialog):
         # 套上之后内容超出就出现滚动条，卡片各自保持该有的高度。
         self.pages.addWidget(self._wrap_scroll(self._build_model_page()))       # 第 0 页
         self.pages.addWidget(self._wrap_scroll(self._build_agent_page()))       # 第 1 页
-        self.pages.addWidget(self._wrap_scroll(self._build_search_page()))      # 第 2 页
-        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 3 页：外观
-        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 4 页：我的信息
-        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 5 页
+        self.pages.addWidget(self._wrap_scroll(self._build_skill_page()))       # 第 2 页：Skill
+        self.pages.addWidget(self._wrap_scroll(self._build_search_page()))      # 第 3 页
+        self.pages.addWidget(self._wrap_scroll(self._build_advanced_page()))    # 第 4 页：高级
+        self.pages.addWidget(self._wrap_scroll(self._build_memory_page()))      # 第 5 页：记忆
+        self.pages.addWidget(self._wrap_scroll(self._build_appearance_page()))  # 第 6 页：外观
+        self.pages.addWidget(self._wrap_scroll(self._build_profile_page()))     # 第 7 页：我的信息
+        self.pages.addWidget(self._wrap_scroll(self._build_about_page()))       # 第 8 页
         return self.pages
 
     @staticmethod
@@ -555,6 +577,140 @@ class XhanggeSettingsDialog(QDialog):
         return page
 
     # ========================================================
+    # 🧩 Skill 设置（外部 skill 目录 + 扫描结果）
+    # ========================================================
+    def _build_skill_page(self):
+        """Skill 页：管理外部 skill 目录，列出输入框里「/」能调用的全部 skill。"""
+        page, layout = self._page_shell()
+        layout.addWidget(_xhangge_title("🧩 Skill 设置喵"))
+        layout.addWidget(_xhangge_hint(
+            "在输入框开头打「/」就能调用 skill 喵。项目自带的学习文档 4 档和 snowcoding 脚手架一直都在；"
+            "想用别的 skill，就在下面添加放 skill 的目录。"
+        ))
+
+        # ---- 卡片一：外部 skill 目录（顺序 = 同名时的优先级）----
+        card, c = _xhangge_card("外部 skill 目录喵")
+        self.skill_dir_list = QListWidget()
+        self.skill_dir_list.setObjectName("XhSkillDirList")
+        self.skill_dir_list.setFixedHeight(110)
+        c.addWidget(self.skill_dir_list)
+        add_btn = _xhangge_btn("📁 添加目录", "SettingsGhostBtn")
+        add_btn.clicked.connect(self._on_add_skill_dir)
+        up_btn = _xhangge_btn("⬆️ 上移", "SettingsGhostBtn")
+        up_btn.clicked.connect(lambda: self._on_move_skill_dir(-1))
+        down_btn = _xhangge_btn("⬇️ 下移", "SettingsGhostBtn")
+        down_btn.clicked.connect(lambda: self._on_move_skill_dir(1))
+        remove_btn = _xhangge_btn("移除", "SettingsGhostBtn")
+        remove_btn.clicked.connect(self._on_remove_skill_dir)
+        c.addLayout(_xhangge_row(add_btn, up_btn, down_btn, remove_btn, None))
+        c.addWidget(_xhangge_hint(
+            "目录下一层的每个子文件夹放一个 SKILL.md（开头写 name 和 description），"
+            ". 开头的隐藏文件夹不扫。同名时内置的优先，其次按这里的顺序，靠上的生效。"
+            "移除只是不再扫这个目录，不会删你的文件喵。"
+        ))
+        layout.addWidget(card)
+
+        # ---- 卡片二：扫描结果（被同名覆盖的标灰）----
+        card2, c2 = _xhangge_card("能用「/」调用的 skill 喵")
+        self.skill_summary_label = _xhangge_text("")
+        refresh_btn = _xhangge_btn("🔄 重新扫描", "SettingsGhostBtn")
+        refresh_btn.clicked.connect(self._refresh_skill_page)
+        c2.addLayout(_xhangge_row(self.skill_summary_label, None, refresh_btn))
+        self.skill_list = QListWidget()
+        self.skill_list.setObjectName("XhSkillList")
+        self.skill_list.setMinimumHeight(240)
+        c2.addWidget(self.skill_list)
+        layout.addWidget(card2)
+        layout.addStretch(1)
+        return page
+
+    def _skill_dirs(self):
+        """设置里当前的外部 skill 目录列表（副本，改它不会直接动设置）。"""
+        return list(self.xhangge_settings.get("skill_dirs") or [])
+
+    def _refresh_skill_page(self):
+        """重新扫一遍目录，刷新「目录列表」和「skill 列表」两张表。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        self.skill_dir_list.clear()
+        for raw in dirs:
+            if Path(raw).expanduser().is_dir():
+                note = f"{len(xhangge_scan_skill_root(raw))} 个 skill"
+            else:
+                note = "目录不存在"
+            self.skill_dir_list.addItem(f"{raw}  ·  {note}")
+        if dirs:
+            self.skill_dir_list.setCurrentRow(min(max(row, 0), len(dirs) - 1))
+
+        entries = xhangge_list_all_skills(dirs)
+        self.skill_list.clear()
+        for entry in entries:
+            text = f"/{entry.name}  ·  {xhangge_skill_source_label(entry)}"
+            desc = xhangge_skill_short_desc(entry, 80)
+            if desc:
+                text += "\n" + desc
+            if entry.shadowed_by:
+                text += f"\n（同名，已被 {entry.shadowed_by} 覆盖，不生效）"
+            item = QListWidgetItem(text)
+            item.setToolTip(entry.skill_dir or entry.description)
+            if entry.shadowed_by:
+                # 去掉 ItemIsEnabled = 显示成灰色、点不了（和左侧导航的禁用项一个做法）
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+            self.skill_list.addItem(item)
+        shadowed = sum(1 for e in entries if e.shadowed_by)
+        summary = f"共 {len(entries)} 个，生效 {len(entries) - shadowed} 个"
+        if shadowed:
+            summary += f"，被同名覆盖 {shadowed} 个"
+        self.skill_summary_label.setText(summary)
+
+    def _save_skill_dirs(self, dirs, select=None):
+        """目录列表改了：写回设置交给主窗口落盘，再刷新页面。"""
+        self.xhangge_settings["skill_dirs"] = xhangge_clean_skill_dirs(dirs)
+        self._emit_settings()
+        self._refresh_skill_page()
+        if select is not None and 0 <= select < self.skill_dir_list.count():
+            self.skill_dir_list.setCurrentRow(select)
+
+    def _on_add_skill_dir(self):
+        """添加一个外部 skill 目录（加在列表最后 = 优先级最低）。"""
+        path = QFileDialog.getExistingDirectory(
+            self, "选一个放 skill 的文件夹喵（下一层每个子文件夹一个 SKILL.md）", ""
+        )
+        if not path:
+            return  # 用户点了取消
+        dirs = self._skill_dirs()
+        if len(xhangge_clean_skill_dirs(dirs + [path])) == len(xhangge_clean_skill_dirs(dirs)):
+            show_warning_dialog(self, "已经加过啦喵", "这个目录已经在列表里了喵～")
+            return
+        dirs.append(path)
+        self._save_skill_dirs(dirs, select=len(dirs) - 1)
+        if not xhangge_scan_skill_root(path):
+            show_warning_dialog(
+                self, "没找到 skill 喵",
+                "这个目录下一层没有带 SKILL.md 的子文件夹喵。\n"
+                "目录先帮你记下了，放好 skill 之后点「🔄 重新扫描」就能看到。",
+            )
+
+    def _on_move_skill_dir(self, offset):
+        """选中的目录上移 / 下移一格（越靠上，同名时越优先）。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        target = row + offset
+        if row < 0 or row >= len(dirs) or not 0 <= target < len(dirs):
+            return
+        dirs[row], dirs[target] = dirs[target], dirs[row]
+        self._save_skill_dirs(dirs, select=target)
+
+    def _on_remove_skill_dir(self):
+        """移除选中的目录（只是不再扫描，不删文件）。"""
+        dirs = self._skill_dirs()
+        row = self.skill_dir_list.currentRow()
+        if row < 0 or row >= len(dirs):
+            return
+        dirs.pop(row)
+        self._save_skill_dirs(dirs, select=min(row, len(dirs) - 1))
+
+    # ========================================================
     # 第 3 页：🔍 搜索设置
     # ========================================================
     def _build_search_page(self):
@@ -592,6 +748,177 @@ class XhanggeSettingsDialog(QDialog):
         layout.addLayout(_xhangge_row(save_btn, None))
         layout.addStretch(1)
         return page
+
+    # ========================================================
+    # 第 3 页：🧩 高级（Agent 上下文管理 + 真实 RAG rerank）
+    # ========================================================
+    _STATUS_LABELS = [
+        ("timestamp", "⏱ 时间戳跟踪（给消息/工具结果加时间，理解时序）"),
+        ("tool_counter", "🔢 工具调用计数（标注第几次调用，触发成本感知）"),
+        ("todo", "📝 TODO 列表管理（write_todos 外部记忆）"),
+        ("detailed_error", "🩺 详细错误信息（类型/参数/栈/修复建议）"),
+        ("system_state", "🖥 系统状态感知（时间/工作目录/OS/Shell/Python）"),
+    ]
+    _COMPACT_LABELS = [
+        ("tool_result_budget", "📦 工具结果预算控制（大输出转存磁盘，只看预览）"),
+        ("noise_deletion", "🧹 噪声直接删除（清理低价值旧工具结果）"),
+        ("api_layer", "☁️ API 层微压缩（本模型栈不支持，预留默认关）"),
+        ("archival_summary", "🗂 归档式摘要（结构化保留逻辑脉络）"),
+        ("full_compression", "🗜 全量压缩（最后手段，带连续失败熔断）"),
+    ]
+
+    def _build_advanced_page(self):
+        """高级页：五状态栏 + 五层压缩的独立开关，以及真实 RAG 的在线 rerank 配置。"""
+        page, layout = self._page_shell()
+        layout.addWidget(_xhangge_title("🧩 高级设置喵"))
+        layout.addWidget(_xhangge_hint(
+            "这里调 Agent 的上下文管理和知识库的真实检索重排喵。不懂就保持默认，都是开着的。"
+        ))
+
+        # ---- 卡片一：五种状态栏 ----
+        card1, c1 = _xhangge_card("Agent 状态栏喵（每项可独立开关）")
+        self.status_checks = {}
+        for key, label in self._STATUS_LABELS:
+            cb = QCheckBox(label)
+            cb.setCursor(xhangge_hand_cursor())
+            self.status_checks[key] = cb
+            c1.addWidget(cb)
+        layout.addWidget(card1)
+
+        # ---- 卡片二：五层上下文压缩 ----
+        card2, c2 = _xhangge_card("上下文压缩喵（每层可独立开关）")
+        self.compact_checks = {}
+        for key, label in self._COMPACT_LABELS:
+            cb = QCheckBox(label)
+            cb.setCursor(xhangge_hand_cursor())
+            self.compact_checks[key] = cb
+            c2.addWidget(cb)
+        layout.addWidget(card2)
+
+        # ---- 卡片三：真实 RAG 在线 rerank ----
+        card3, c3 = _xhangge_card("知识库 rerank 模型喵（真实重排）")
+        self.rerank_enabled_check = QCheckBox("启用混合检索 + rerank 精排（top30 召回 → top10）")
+        self.rerank_enabled_check.setCursor(xhangge_hand_cursor())
+        c3.addWidget(self.rerank_enabled_check)
+        self.rerank_url_edit = QLineEdit()
+        self.rerank_url_edit.setPlaceholderText("https://api.siliconflow.cn/v1")
+        c3.addLayout(_xhangge_row(_xhangge_text("接口根地址"), self.rerank_url_edit))
+        self.rerank_key_edit = QLineEdit()
+        self.rerank_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.rerank_key_edit.setPlaceholderText("sk-xxxx（rerank 服务的 API Key）")
+        c3.addLayout(_xhangge_row(_xhangge_text("API Key"), self.rerank_key_edit))
+        self.rerank_model_edit = QLineEdit()
+        self.rerank_model_edit.setPlaceholderText("BAAI/bge-reranker-v2-m3")
+        c3.addLayout(_xhangge_row(_xhangge_text("rerank 模型"), self.rerank_model_edit))
+        c3.addWidget(_xhangge_hint(
+            "填一个 bge-reranker 类在线服务（硅基流动/Jina/DashScope 等，/rerank 接口）。"
+            "没填或留空时，检索会退回本地重排喵（仍是真实向量 + 真实 BM25 召回）。"
+        ))
+        layout.addWidget(card3)
+
+        save_btn = _xhangge_btn("💾 保存高级设置喵")
+        save_btn.clicked.connect(self._on_save_advanced_clicked)
+        layout.addLayout(_xhangge_row(save_btn, None))
+        layout.addStretch(1)
+        return page
+
+    def _on_save_advanced_clicked(self):
+        """保存高级页：把开关与 rerank 配置写进设置并落盘。"""
+        self.xhangge_settings["agent_status"] = {
+            key: cb.isChecked() for key, cb in self.status_checks.items()
+        }
+        self.xhangge_settings["agent_compaction"] = {
+            key: cb.isChecked() for key, cb in self.compact_checks.items()
+        }
+        self.xhangge_settings["rerank_enabled"] = self.rerank_enabled_check.isChecked()
+        self.xhangge_settings["rerank_base_url"] = self.rerank_url_edit.text().strip()
+        self.xhangge_settings["rerank_api_key"] = self.rerank_key_edit.text().strip()
+        self.xhangge_settings["rerank_model"] = self.rerank_model_edit.text().strip()
+        self._emit_settings()
+        show_ok_dialog(self, "保存好啦喵", "高级设置已经记下来了喵，下次 Agent/检索就按这个来～")
+
+    # ========================================================
+    # 第 4 页：🧠 记忆（总开关 / 整理周期 / 隐私 / 上下文窗口）
+    # ========================================================
+    def _build_memory_page(self):
+        """记忆页：控制记忆系统是否工作、多久深度整理一次、在线模型时的隐私保护。"""
+        page, layout = self._page_shell()
+        layout.addWidget(_xhangge_title("🧠 记忆设置喵"))
+        layout.addWidget(_xhangge_hint(
+            "雪花喵会把聊过的事整理成短期记忆、长期记忆和你的个人信息（实体记忆）。"
+            "聊天栏上的「🧠 记忆喵」只管回答前要不要翻记忆；这里管整个记忆系统喵。"
+        ))
+
+        card1, c1 = _xhangge_card("记忆总开关喵")
+        self.memory_enabled_check = QCheckBox("启用记忆系统")
+        self.memory_enabled_check.setCursor(xhangge_hand_cursor())
+        c1.addWidget(self.memory_enabled_check)
+        c1.addWidget(_xhangge_hint(
+            "关闭后完全不写、不读任何记忆。开着时，即使聊天栏的「🧠 记忆喵」关着，"
+            "雪花喵也会在后台悄悄记下对话，只是回答时不去翻喵。"
+        ))
+        layout.addWidget(card1)
+
+        card2, c2 = _xhangge_card("深度整理喵")
+        self.memory_daily_radio = QRadioButton("每天整理一次")
+        self.memory_weekly_radio = QRadioButton("每周整理一次")
+        self._memory_cycle_group = QButtonGroup(page)
+        for radio in (self.memory_daily_radio, self.memory_weekly_radio):
+            radio.setCursor(xhangge_hand_cursor())
+            self._memory_cycle_group.addButton(radio)
+            c2.addWidget(radio)
+        c2.addWidget(_xhangge_hint(
+            "每次任务结束都会做轻量去重；深度整理会把攒下的经历提炼成通用知识和固定流程。"
+            "软件没开着时错过的整理，下次打开会补上喵。"
+        ))
+        layout.addWidget(card2)
+
+        card3, c3 = _xhangge_card("隐私与上下文喵")
+        self.memory_redact_check = QCheckBox("使用在线模型时，把个人信息换成占位符再发送")
+        self.memory_redact_check.setCursor(xhangge_hand_cursor())
+        c3.addWidget(self.memory_redact_check)
+        self.online_ctx_spin = QSpinBox()
+        self.online_ctx_spin.setRange(8000, 2000000)
+        self.online_ctx_spin.setSingleStep(8192)
+        self.online_ctx_spin.setSuffix(" token")
+        self.online_ctx_spin.setFixedWidth(160)
+        c3.addLayout(_xhangge_row(
+            _xhangge_text("在线模型上下文窗口："), self.online_ctx_spin, None
+        ))
+        c3.addWidget(_xhangge_hint(
+            "上下文用量按这个窗口计算；到 75% 时雪花喵会在后台压缩上下文、整理长期记忆喵。"
+            "本地模型固定按 " + str(xhangge_config.XHANGGE_NUM_CTX) + " token 计算。"
+        ))
+        layout.addWidget(card3)
+
+        manage_btn = _xhangge_btn("🗂 管理记忆喵", "SettingsGhostBtn")
+        manage_btn.clicked.connect(self._on_manage_memory_clicked)
+        save_btn = _xhangge_btn("💾 保存记忆设置喵")
+        save_btn.clicked.connect(self._on_save_memory_clicked)
+        layout.addLayout(_xhangge_row(save_btn, manage_btn, None))
+        layout.addStretch(1)
+        return page
+
+    def _on_save_memory_clicked(self):
+        """保存记忆页：写回设置并落盘。"""
+        memory = dict(self.xhangge_settings.get("memory") or {})
+        memory["enabled"] = self.memory_enabled_check.isChecked()
+        memory["deep_consolidation"] = (
+            "weekly" if self.memory_weekly_radio.isChecked() else "daily")
+        memory["redact_online"] = self.memory_redact_check.isChecked()
+        self.xhangge_settings["memory"] = memory
+        self.xhangge_settings["online_context_window"] = self.online_ctx_spin.value()
+        self._emit_settings()
+        show_ok_dialog(self, "保存好啦喵", "记忆设置已经记下来了喵～")
+
+    def _on_manage_memory_clicked(self):
+        """打开记忆管理窗口（短期记忆 + 实体记忆）。"""
+        session_id = getattr(self.parent(), "current_session_id", None)
+        try:
+            dialog = XhanggeMemoryDialog(self, self.db, session_id)
+            dialog.exec()
+        except Exception as error:
+            show_warning_dialog(self, "打不开记忆管理喵", f"（{type(error).__name__}）{error}")
 
     # ========================================================
     # 第 4 页：🎨 外观（主题切换，从侧边栏搬过来的）
@@ -866,6 +1193,9 @@ class XhanggeSettingsDialog(QDialog):
             "sandbox_timeout", xhangge_config.XHANGGE_SANDBOX_TIMEOUT
         )))
 
+        # ---- Skill 页：目录列表 + 扫描结果 ----
+        self._refresh_skill_page()
+
         # ---- 搜索页 ----
         engine = self.xhangge_settings.get("search_engine", "ddgs")
         self.radio_tavily.blockSignals(True)
@@ -874,6 +1204,38 @@ class XhanggeSettingsDialog(QDialog):
         self.radio_tavily.blockSignals(False)
         self.tavily_key_edit.setText(self.xhangge_settings.get("tavily_api_key", ""))
         self._on_search_radio_changed()
+
+        # ---- 高级页：五状态栏 + 五层压缩开关 + rerank 配置 ----
+        status = self.xhangge_settings.get("agent_status", {}) or {}
+        for key, cb in self.status_checks.items():
+            cb.setChecked(bool(status.get(
+                key, xhangge_config.XHANGGE_AGENT_STATUS_DEFAULTS.get(key, True))))
+        compaction = self.xhangge_settings.get("agent_compaction", {}) or {}
+        for key, cb in self.compact_checks.items():
+            cb.setChecked(bool(compaction.get(
+                key, xhangge_config.XHANGGE_AGENT_COMPACTION_DEFAULTS.get(key, True))))
+        self.rerank_enabled_check.setChecked(
+            bool(self.xhangge_settings.get("rerank_enabled", True)))
+        self.rerank_url_edit.setText(self.xhangge_settings.get("rerank_base_url", ""))
+        self.rerank_key_edit.setText(self.xhangge_settings.get("rerank_api_key", ""))
+        self.rerank_model_edit.setText(self.xhangge_settings.get(
+            "rerank_model", xhangge_config.XHANGGE_RERANK_DEFAULTS["model"]))
+
+        # ---- 记忆页：总开关 / 深度整理周期 / 在线脱敏 / 在线上下文窗口 ----
+        memory = dict(xhangge_config.XHANGGE_MEMORY_DEFAULTS)
+        if isinstance(self.xhangge_settings.get("memory"), dict):
+            memory.update(self.xhangge_settings["memory"])
+        self.memory_enabled_check.setChecked(bool(memory.get("enabled", True)))
+        weekly = memory.get("deep_consolidation") == "weekly"
+        self.memory_weekly_radio.setChecked(weekly)
+        self.memory_daily_radio.setChecked(not weekly)
+        self.memory_redact_check.setChecked(bool(memory.get("redact_online", True)))
+        try:
+            window = int(self.xhangge_settings.get(
+                "online_context_window", xhangge_config.XHANGGE_ONLINE_CONTEXT_WINDOW))
+        except (TypeError, ValueError):
+            window = xhangge_config.XHANGGE_ONLINE_CONTEXT_WINDOW
+        self.online_ctx_spin.setValue(window)
 
         # ---- 外观页：选中当前正在用的主题 ----
         current_theme = self.xhangge_settings.get("theme", "pink")
@@ -888,15 +1250,17 @@ class XhanggeSettingsDialog(QDialog):
         # ---- 最后统一刷一次「哪些控件能用」----
         self._on_backend_radio_changed()
 
-    def _refresh_local_status(self):
+    def _refresh_local_status(self, force=False):
         """刷新 Ollama / 模型状态小药丸。
 
         优先读启动时探测好的缓存；只有缓存没有、或本地模型变了才后台重新探测。
         （模型变了 = 用户在本地模型下拉框切换了模型，这是唯一需要二次探测的情况）
         """
+        if self._xhangge_closing:
+            return
         model_id = self.local_model_combo.currentData()
         cache = xhangge_get_cached_status()
-        if cache is not None and cache.get("model_id") == model_id:
+        if not force and cache is not None and cache.get("model_id") == model_id:
             # 缓存命中 → 直接显示，不重复跑脚本
             self._on_status_ready(
                 cache["ollama_ok"], cache["version"], cache["models"]
@@ -917,7 +1281,7 @@ class XhanggeSettingsDialog(QDialog):
             self._status_worker = None
         self._status_worker = XhanggeLocalStatusWorker(model_id)
         self._status_worker.status_ready.connect(self._on_status_ready)
-        self._status_worker.finished.connect(self._status_worker.deleteLater)
+        self._xhangge_track_worker(self._status_worker)
         self._status_worker.start()
 
     def _on_status_ready(self, ollama_ok, version, models):
@@ -937,7 +1301,7 @@ class XhanggeSettingsDialog(QDialog):
         installed = False
         for m in models:
             # 前缀匹配："bge-m3" 能匹配上 Ollama 返回的 "bge-m3:latest"
-            if m == model_id or m.split(":")[0] == model_id.split(":")[0]:
+            if xhangge_model_name_matches(m, model_id):
                 installed = True
                 break
         if model_id and installed:
@@ -1091,18 +1455,18 @@ class XhanggeSettingsDialog(QDialog):
         self._install_worker = XhanggeOllamaInstallWorker()
         self._install_worker.install_progress.connect(self._on_pull_progress)
         self._install_worker.install_finished.connect(self._on_install_finished)
-        self._install_worker.finished.connect(self._install_worker.deleteLater)
+        self._xhangge_track_worker(self._install_worker)
         self._install_worker.start()
 
     def _start_model_download(self, model_id):
-        """后台把模型 gguf 下载到项目 local_model 文件夹。"""
+        """通过 Ollama 下载并注册模型，完成后可直接聊天。"""
         self._set_pull_busy(True)
         self.pull_progress.setVisible(True)
         self.pull_progress.xhangge_set_indeterminate("准备下载模型喵")
-        self._download_worker = XhanggeModelDownloadWorker(model_id)
-        self._download_worker.download_progress.connect(self._on_pull_progress)
-        self._download_worker.download_finished.connect(self._on_pull_finished)
-        self._download_worker.finished.connect(self._download_worker.deleteLater)
+        self._download_worker = XhanggeOllamaPullWorker(model_id)
+        self._download_worker.pull_progress.connect(self._on_pull_progress)
+        self._download_worker.pull_finished.connect(self._on_pull_finished)
+        self._xhangge_track_worker(self._download_worker)
         self._download_worker.start()
 
     def _set_pull_busy(self, busy):
@@ -1130,6 +1494,8 @@ class XhanggeSettingsDialog(QDialog):
 
     def _on_pull_finished(self, ok, message):
         """模型下载结束（成功、失败、或用户手动停止）。"""
+        if self._xhangge_closing:
+            return
         self._download_worker = None
         self._set_pull_busy(False)
 
@@ -1146,11 +1512,13 @@ class XhanggeSettingsDialog(QDialog):
             self.pull_progress.setVisible(False)
             self.pull_progress.xhangge_reset()
             show_warning_dialog(self, "下载没成功喵", message)
-        # 无论成功失败，模型的安装状态都可能变了，刷一下小药丸
-        self._refresh_local_status()
+        # 安装状态已变化，不使用启动时的旧缓存。
+        self._refresh_local_status(force=True)
 
     def _on_install_finished(self, ok, message):
         """Ollama 安装流程结束。"""
+        if self._xhangge_closing:
+            return
         self._install_worker = None
         self._set_pull_busy(False)
         self.pull_progress.setVisible(False)
@@ -1159,7 +1527,7 @@ class XhanggeSettingsDialog(QDialog):
             show_ok_dialog(self, "Ollama 装好啦喵", message)
         else:
             show_warning_dialog(self, "没装成喵", message)
-        self._refresh_local_status()
+        self._refresh_local_status(force=True)
 
     # ---------------- 在线 API ----------------
     def _on_online_selected(self, *_):
@@ -1207,7 +1575,7 @@ class XhanggeSettingsDialog(QDialog):
 
         self._test_worker = XhanggeOnlineTestWorker(base_url, api_key, model_name)
         self._test_worker.test_finished.connect(self._on_test_finished)
-        self._test_worker.finished.connect(self._test_worker.deleteLater)
+        self._xhangge_track_worker(self._test_worker)
         self._test_worker.start()
 
     def _on_test_finished(self, ok, message):
@@ -1240,7 +1608,7 @@ class XhanggeSettingsDialog(QDialog):
         # 标记：这次测试是为了保存，走专门的回调分支
         self._test_worker = XhanggeOnlineTestWorker(base_url, api_key, model_name)
         self._test_worker.test_finished.connect(self._on_save_test_finished)
-        self._test_worker.finished.connect(self._test_worker.deleteLater)
+        self._xhangge_track_worker(self._test_worker)
         self._test_worker.start()
 
     def _on_save_test_finished(self, ok, message):
@@ -1402,42 +1770,15 @@ class XhanggeSettingsDialog(QDialog):
     # ========================================================
     # 关窗收尾
     # ========================================================
-    def closeEvent(self, event):
-        """关窗前把最新的数字输入框值存一下，并停掉还在跑的后台线程。
-
-        为什么要停线程：
-        窗口关了之后，线程发信号回来时接收方已经被销毁，
-        Qt 会直接崩掉（典型报错是 wrapped C/C++ object has been deleted）。
-        所以关窗前必须先让线程停下来并等它真的结束。
-        """
+    def done(self, result):
+        """关闭按钮、Escape、accept/reject 都等后台线程安全结束。"""
+        self._xhangge_closing = True
         self._emit_settings()
-        # 安装 / 下载线程先停掉（下载的是大文件，能被取消）
-        if self._install_worker is not None:
-            self._install_worker.request_stop()
-            self._install_worker.wait(3000)  # 最多等 3 秒，避免关窗卡住
-            self._install_worker = None
-        if self._download_worker is not None:
-            self._download_worker.request_stop()
-            self._download_worker.wait(3000)
-            self._download_worker = None
-        # 测试/验证线程没法中途取消（一次 HTTP 请求发出去就只能等结果）。
-        # 先把它的信号全部断开——这样即使它在窗口销毁之后才跑完，
-        # 信号也不会再打到已经不存在的界面上，就不会崩了。
-        # （可能连着"测试连接"或"保存前验证"两个回调中的某一个，
-        #   所以用不带参数的 disconnect() 全断喵）
-        if self._test_worker is not None:
-            try:
-                self._test_worker.test_finished.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            self._test_worker = None
-        # 后台探测 Ollama 状态的线程：断开信号，别让它在窗口销毁后再打回来
-        if self._status_worker is not None:
-            try:
-                self._status_worker.status_ready.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            self._status_worker = None
-        # 停掉进度条的定时器，别让它在后台空转
+        if self._xhangge_wait_before_close(lambda: self.done(result)):
+            return
         self.pull_progress.xhangge_reset()
-        super().closeEvent(event)
+        super().done(result)
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.reject()

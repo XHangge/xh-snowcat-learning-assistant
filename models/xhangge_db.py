@@ -5,24 +5,27 @@ xhangge_db —— SQLite 数据库层（负责"记忆"）
 所有数据都保存在本地一个 SQLite 数据库文件里：
     ~/.xh_snowcat/xhangge_chat.db
 
-数据表结构（原有 2 张 + 新增 5 张）：
+数据表结构（原有 2 张 + 新增 6 张）：
 
 1. sessions   会话表：id / title / created_at
               改造后追加两列：xhangge_chat_mode、xhangge_rag_enabled
+              （后来又加了记忆开关、Agent 档位、当前挂着的 skill：xhangge_active_skill）
 2. messages   消息表：id / session_id / role / content / created_at
 3. xhangge_knowledge_bases    知识库元信息（名字、容量、对应的 Chroma collection）
 4. xhangge_kb_files           每个知识库里有哪些文件（含副本路径、块数）
 5. xhangge_session_kb_links   会话 ↔ 知识库 绑定关系（多对多，每会话最多 3 个）
 6. xhangge_model_configs      在线大模型 API 配置（全表只有一行 is_active=1）
 7. xhangge_skill_tasks        学习文档 / 问答集的生成记录
+8. xhangge_skill_usage        「/」调用 skill 的次数和最近使用时间（提示框排序用）
 
 向量数据放在独立的 Chroma 向量库里边：（~/.xh_snowcat/xhangge_chroma/），这个数据库只存元信息。
 
-说明：数据库操作主要发生在主线程（界面线程）。后台线程只在任务，结束时写一次，SQLite 自带写锁且写入频率极低，不需要额外加锁。
+说明：每个线程使用独立连接，数据库开启 WAL 日志模式，界面线程读取和后台线程（记忆、轨迹、知识库导入）写入可以并发进行。
 
 """
 
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -45,17 +48,35 @@ class XhanggeDatabase:
         self.db_path = Path(db_path)
         # 数据库文件放在 ~/.xh_snowcat/ 里，目录不存在就先创建
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # 连接数据库（文件不存在时 sqlite 会自动创建）
-        # check_same_thread=False：允许非创建线程使用（保险起见打开，本项目主要在主线程用）
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        # 让查询结果可以像字典一样按列名取值，例如 row["title"]
-        self._conn.row_factory = sqlite3.Row
-        # 打开外键支持：删除会话时，自动连带删除它下面的所有消息
-        self._conn.execute("PRAGMA foreign_keys = ON")
+        # 每个线程一条独立连接（后台记忆/轨迹写入不和界面线程抢同一连接）；
+        # WAL 日志模式让读写可以并发，busy_timeout 避免短暂锁竞争直接报错。
+        self._local = threading.local()
+        self._all_conns = []
+        self._conns_lock = threading.Lock()
+        self._closed = False
         # 建表
         self._create_tables()
         # 升级老数据库（给 sessions 补上新增的两列）
         self._xhangge_migrate()
+
+    @property
+    def _conn(self):
+        """当前线程专属的连接（首次使用时创建）。"""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            if self._closed:
+                raise sqlite3.ProgrammingError("database is closed")
+            conn = sqlite3.connect(str(self.db_path), timeout=10, check_same_thread=False)
+            # 让查询结果可以像字典一样按列名取值，例如 row["title"]
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            # 打开外键支持：删除会话时，自动连带删除它下面的所有消息
+            conn.execute("PRAGMA foreign_keys = ON")
+            self._local.conn = conn
+            with self._conns_lock:
+                self._all_conns.append(conn)
+        return conn
 
     # --------------------------------------------------------
     # 内部工具
@@ -163,6 +184,34 @@ class XhanggeDatabase:
             )
             """
         )
+        # snowcoding 实践式代码教学的课程状态（一个会话一门课）。
+        # outline_json 存章节数组 [{"title","done"}, ...]。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS xhangge_coding_courses (
+                session_id      INTEGER PRIMARY KEY,
+                project_dir     TEXT    NOT NULL DEFAULT '',
+                topic           TEXT    NOT NULL DEFAULT '',
+                phase           TEXT    NOT NULL DEFAULT 'ask',
+                outline_json    TEXT    NOT NULL DEFAULT '[]',
+                current_chapter INTEGER NOT NULL DEFAULT 0,
+                updated_at      TEXT    NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        # 「/」调用 skill 的使用统计：提示框按"最常用"排序就靠它。
+        # 按 skill 名记，不分会话（常用是你这个人的习惯，不是某个会话的）。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS xhangge_skill_usage (
+                skill_name   TEXT    PRIMARY KEY,
+                use_count    INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT    NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def _xhangge_migrate(self):
@@ -197,6 +246,21 @@ class XhanggeDatabase:
                 "xhangge_rag_enabled",
                 "ALTER TABLE sessions ADD COLUMN xhangge_rag_enabled "
                 "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "xhangge_memory_enabled",
+                "ALTER TABLE sessions ADD COLUMN xhangge_memory_enabled "
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "xhangge_agent_tier",
+                "ALTER TABLE sessions ADD COLUMN xhangge_agent_tier "
+                "TEXT NOT NULL DEFAULT 'low'",
+            ),
+            (
+                "xhangge_active_skill",
+                "ALTER TABLE sessions ADD COLUMN xhangge_active_skill "
+                "TEXT NOT NULL DEFAULT ''",
             ),
         ]
         changed = False
@@ -318,13 +382,15 @@ class XhanggeDatabase:
             is_skill —— 这条是不是"学习技能的产出"（生成的文档/问答集）。
                         默认 False。打上标记后，get_messages 的
                         exclude_skill 参数就能把它筛出去。
+        返回：新消息的 id（执行轨迹按它关联到这条回答）。
         """
-        self._conn.execute(
+        cur = self._conn.execute(
             "INSERT INTO messages (session_id, role, content, xhangge_is_skill, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
             (session_id, role, content, 1 if is_skill else 0, self._now()),
         )
         self._conn.commit()
+        return cur.lastrowid
 
     def get_messages(self, session_id, exclude_skill=False):
         """取出某个会话的全部消息，按时间正序（先问的在前）。
@@ -336,20 +402,20 @@ class XhanggeDatabase:
                            生成新的学习资料用这个：素材是"聊过的内容"，
                            不是"之前生成的资料"——不然模型会把旧资料整段抄进新文档。
 
-        返回值：[{"role": "user", "content": "xx", "xhangge_is_skill": 0}, ...]
+        返回值：[{"id": 1, "role": "user", "content": "xx", "xhangge_is_skill": 0}, ...]
         （多带一个"是否技能产出"的标记，界面加载历史时靠它决定
         要不要给这条消息挂「💾 导出喵」按钮；拼请求的代码只取
         role 和 content，多出来的字段不影响它们喵）
         """
         if exclude_skill:
             rows = self._conn.execute(
-                "SELECT role, content, xhangge_is_skill FROM messages "
+                "SELECT id, role, content, xhangge_is_skill FROM messages "
                 "WHERE session_id = ? AND xhangge_is_skill = 0 ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT role, content, xhangge_is_skill FROM messages "
+                "SELECT id, role, content, xhangge_is_skill FROM messages "
                 "WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
@@ -368,7 +434,8 @@ class XhanggeDatabase:
         from models.xhangge_schemas import XhanggeSessionState
 
         row = self._conn.execute(
-            "SELECT xhangge_chat_mode, xhangge_rag_enabled FROM sessions WHERE id = ?",
+            "SELECT xhangge_chat_mode, xhangge_rag_enabled, xhangge_memory_enabled, "
+            "xhangge_agent_tier, xhangge_active_skill FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -379,15 +446,43 @@ class XhanggeDatabase:
             chat_mode=row["xhangge_chat_mode"],
             rag_enabled=bool(row["xhangge_rag_enabled"]),
             kb_ids=self.xhangge_get_session_kb_ids(session_id),
+            memory_enabled=bool(row["xhangge_memory_enabled"]),
+            agent_tier=row["xhangge_agent_tier"] or "low",
+            active_skill=row["xhangge_active_skill"] or "",
         )
 
-    def xhangge_set_session_mode(self, session_id, chat_mode):
-        """记住这个会话用的是 Chat 还是 Agent 模式。
+    def xhangge_set_session_skill(self, session_id, skill_name):
+        """记住这个会话挂着哪个 skill（传空字符串 = 卸下）。"""
+        self._conn.execute(
+            "UPDATE sessions SET xhangge_active_skill = ? WHERE id = ?",
+            ((skill_name or "").strip(), session_id),
+        )
+        self._conn.commit()
 
-        参数 chat_mode 只接受 'chat' 或 'agent'，
+    def xhangge_set_session_memory_enabled(self, session_id, enabled):
+        """记住这个会话的记忆开关（开启时回答前检索并注入记忆）。"""
+        self._conn.execute(
+            "UPDATE sessions SET xhangge_memory_enabled = ? WHERE id = ?",
+            (1 if enabled else 0, session_id),
+        )
+        self._conn.commit()
+
+    def xhangge_set_session_agent_tier(self, session_id, tier):
+        """记住这个会话的 Agent 档位上限（low / high / max）。"""
+        tier = tier if tier in xhangge_config.XHANGGE_AGENT_TIERS else "low"
+        self._conn.execute(
+            "UPDATE sessions SET xhangge_agent_tier = ? WHERE id = ?",
+            (tier, session_id),
+        )
+        self._conn.commit()
+
+    def xhangge_set_session_mode(self, session_id, chat_mode):
+        """记住这个会话用的是 Chat / Agent / snowcoding 模式。
+
+        参数 chat_mode 只接受 'chat' / 'agent' / 'snowcoding'，
         传别的值一律当成 'chat'（防御性处理，避免脏数据进库）。
         """
-        mode = chat_mode if chat_mode in ("chat", "agent") else "chat"
+        mode = chat_mode if chat_mode in ("chat", "agent", "snowcoding") else "chat"
         self._conn.execute(
             "UPDATE sessions SET xhangge_chat_mode = ? WHERE id = ?",
             (mode, session_id),
@@ -406,6 +501,108 @@ class XhanggeDatabase:
             (1 if enabled else 0, session_id),
         )
         self._conn.commit()
+
+    # --------------------------------------------------------
+    # snowcoding 课程状态（一个会话一门课）
+    # --------------------------------------------------------
+    def xhangge_get_course(self, session_id):
+        """读取某会话的 snowcoding 课程状态；没有则返回 None。"""
+        import json
+
+        from snowcoding.state import XhanggeCourseState
+
+        row = self._conn.execute(
+            "SELECT project_dir, topic, phase, outline_json, current_chapter "
+            "FROM xhangge_coding_courses WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            chapters = json.loads(row["outline_json"] or "[]")
+        except (ValueError, TypeError):
+            chapters = []
+        return XhanggeCourseState(
+            session_id=session_id,
+            project_dir=row["project_dir"] or "",
+            topic=row["topic"] or "",
+            phase=row["phase"] or "ask",
+            chapters=chapters if isinstance(chapters, list) else [],
+            current_chapter=row["current_chapter"] or 0,
+        )
+
+    def xhangge_ensure_course(self, session_id, project_dir):
+        """激活 snowcoding 时建/更新课程行（记住项目目录，阶段回到 ask）。"""
+        existing = self._conn.execute(
+            "SELECT session_id FROM xhangge_coding_courses WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is None:
+            self._conn.execute(
+                "INSERT INTO xhangge_coding_courses "
+                "(session_id, project_dir, topic, phase, outline_json, "
+                "current_chapter, updated_at) VALUES (?, ?, '', 'ask', '[]', 0, ?)",
+                (session_id, project_dir or "", self._now()),
+            )
+        else:
+            # 复开：只更新项目目录，保留已有大纲/进度
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET project_dir = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (project_dir or "", self._now(), session_id),
+            )
+        self._conn.commit()
+
+    def xhangge_set_course_phase(self, session_id, phase, topic=None):
+        """更新课程阶段（可选同时更新 topic）。"""
+        if topic is None:
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET phase = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (phase, self._now(), session_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE xhangge_coding_courses SET phase = ?, topic = ?, "
+                "updated_at = ? WHERE session_id = ?",
+                (phase, topic, self._now(), session_id),
+            )
+        self._conn.commit()
+
+    def xhangge_save_course_outline(self, session_id, title, chapter_titles):
+        """登记大纲：章节标题列表 → [{"title","done"}]，进度设到第 1 章，阶段 outline。"""
+        import json
+
+        chapters = [{"title": t, "done": False} for t in chapter_titles]
+        topic = (title or "").strip()
+        self._conn.execute(
+            "UPDATE xhangge_coding_courses SET outline_json = ?, current_chapter = 1, "
+            "phase = 'outline', topic = CASE WHEN ? = '' THEN topic ELSE ? END, "
+            "updated_at = ? WHERE session_id = ?",
+            (json.dumps(chapters, ensure_ascii=False), topic, topic,
+             self._now(), session_id),
+        )
+        self._conn.commit()
+
+    def xhangge_set_course_chapter(self, session_id, index):
+        """推进到第 index 章（1-based）；把之前的章标记完成。越界返回 False。"""
+        import json
+
+        course = self.xhangge_get_course(session_id)
+        if course is None or not course.chapters:
+            return False
+        if index < 1 or index > len(course.chapters):
+            return False
+        chapters = course.chapters
+        for i, ch in enumerate(chapters, start=1):
+            ch["done"] = i < index
+        self._conn.execute(
+            "UPDATE xhangge_coding_courses SET outline_json = ?, current_chapter = ?, "
+            "phase = 'outline', updated_at = ? WHERE session_id = ?",
+            (json.dumps(chapters, ensure_ascii=False), index, self._now(), session_id),
+        )
+        self._conn.commit()
+        return True
 
     def xhangge_get_session_kb_ids(self, session_id):
         """查这个会话绑定了哪几个知识库，返回 id 列表（可能是空列表）"""
@@ -777,12 +974,37 @@ class XhanggeDatabase:
         self._conn.commit()
         return cursor.lastrowid
 
+    def xhangge_record_skill_use(self, skill_name):
+        """「/skill名」真正发出去一次，就给它记一次（次数 +1，刷新最近使用时间）。"""
+        name = (skill_name or "").strip()
+        if not name:
+            return
+        self._conn.execute(
+            "INSERT INTO xhangge_skill_usage (skill_name, use_count, last_used_at) "
+            "VALUES (?, 1, ?) ON CONFLICT(skill_name) DO UPDATE SET "
+            "use_count = use_count + 1, last_used_at = excluded.last_used_at",
+            (name, self._now()),
+        )
+        self._conn.commit()
+
+    def xhangge_get_skill_usage(self):
+        """读全部使用统计，返回 {skill 名: (次数, 最近使用时间)}。"""
+        rows = self._conn.execute(
+            "SELECT skill_name, use_count, last_used_at FROM xhangge_skill_usage"
+        ).fetchall()
+        return {row["skill_name"]: (row["use_count"], row["last_used_at"]) for row in rows}
+
     # --------------------------------------------------------
     # 收尾
     # --------------------------------------------------------
     def close(self):
-        """关闭数据库连接（程序退出时调用，养成好习惯喵）"""
-        try:
-            self._conn.close()
-        except sqlite3.Error:
-            pass
+        """关闭全部线程的数据库连接（程序退出时调用，养成好习惯喵）"""
+        self._closed = True
+        with self._conns_lock:
+            conns, self._all_conns = self._all_conns, []
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._local = threading.local()

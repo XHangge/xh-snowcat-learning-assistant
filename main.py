@@ -21,8 +21,46 @@ import 是要花时间的（Qt 界面模块加载约半秒）。
 现在先弹 splash 再导入，用户双击的第一帧就有画面了喵。
 """
 
+import importlib.util
+import os
 import sys
 from pathlib import Path
+
+
+def _xhangge_fix_proxy_env():
+    """本机 Ollama 必须直连：把 localhost 加进 NO_PROXY。
+
+    另外，httpx 一看到 SOCKS 形式的 ALL_PROXY 就会在建客户端时加载 socksio，
+    没装就直接报错（连本机 Ollama 也失败）。没有 socksio 时去掉 SOCKS 代理，
+    HTTP(S)_PROXY 仍然保留给在线 API 使用。
+    """
+    hosts = [h for h in os.environ.get("NO_PROXY", os.environ.get("no_proxy", "")).split(",") if h]
+    for host in ("localhost", "127.0.0.1", "::1"):
+        if host not in hosts:
+            hosts.append(host)
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(hosts)
+    if importlib.util.find_spec("socksio") is None:
+        for key in ("ALL_PROXY", "all_proxy"):
+            if os.environ.get(key, "").lower().startswith("socks"):
+                os.environ.pop(key, None)
+
+
+_xhangge_fix_proxy_env()
+
+
+def _xhangge_bundle_tiktoken():
+    """上下文用量估算用的 cl100k 编码表随应用打包，离线也能精确计数。"""
+    if os.environ.get("TIKTOKEN_CACHE_DIR"):
+        return
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    for candidate in (base / "assets" / "tiktoken",
+                      Path(sys.executable).resolve().parent.parent / "Resources" / "assets" / "tiktoken"):
+        if candidate.is_dir():
+            os.environ["TIKTOKEN_CACHE_DIR"] = str(candidate)
+            return
+
+
+_xhangge_bundle_tiktoken()
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont, QIcon
@@ -47,7 +85,7 @@ def main():
     app.setFont(font)
 
     # 应用图标：任务栏/系统标题栏用雪花喵头像（Windows 用 .ico 更清晰）
-    assets_dir = Path(__file__).resolve().parent / "assets" / "xhangge_catgirl"
+    assets_dir = xhangge_config.xhangge_assets_dir() / "xhangge_catgirl"
     icon_path = (
         assets_dir / "avatar.ico"
         if sys.platform == "win32"
@@ -109,7 +147,13 @@ def main():
     QTimer.singleShot(150, lambda: xhangge_startup_checks(window))
 
     # ---- 7. 事件循环：程序在这里持续运行，直到窗口被关闭 ----
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    # A quick close can happen while the bounded startup probe is still running.
+    # Retain its QThread until it finishes; destroying a live QThread aborts Qt.
+    # The probe has bounded subprocess/HTTP timeouts; never wait forever on exit.
+    if _startup_status_worker.isRunning():
+        _startup_status_worker.wait(25_000)
+    sys.exit(exit_code)
 
 
 def xhangge_startup_checks(window):
@@ -154,39 +198,40 @@ def xhangge_startup_checks(window):
 
 
 def xhangge_selftest():
-    """自检模式：导入所有重家伙（含原生模块 pydantic_core 等），打印结果退出。
+    """Run isolated source/bundle checks without touching existing conversations."""
+    import argparse
+    import json
+    import traceback
 
-    用途：验证"从 Finder 双击启动"和"从终端启动"行为是否一致
-    （macOS 的库验证只在 LaunchServices 启动链路上拦截不同团队签名的
-    原生库，终端启动会绕过——所以要用这个在两种环境下分别测喵）。
-    """
-    results = []
+    parser = argparse.ArgumentParser(description="snowcat isolated application checks")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--selftest-ollama", action="store_true")
+    parser.add_argument("--selftest-output", type=Path,
+                        default=xhangge_config.XHANGGE_DATA_DIR / "xhangge_selftest.json")
+    parser.add_argument("--selftest-screenshots", type=Path)
+    args = parser.parse_args()
     try:
-        import pydantic_core  # noqa: F401
-        results.append("pydantic_core ok")
-    except Exception as e:
-        results.append(f"pydantic_core FAIL: {e}")
-    try:
-        from services.xhangge_llm_router import _xhangge_build_llm  # noqa: F401
-        results.append("llm_router ok")
-    except Exception as e:
-        results.append(f"llm_router FAIL: {e}")
-    line = "SELFTEST: " + "; ".join(results)
-    print(line, flush=True)
-    # 从 Finder 双击启动时 stdout 会丢，所以同时写一份到文件里
-    try:
-        from datetime import datetime
+        from tools.xhangge_selftest import run_selftest
 
-        log = xhangge_config.XHANGGE_DATA_DIR / "xhangge_selftest.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%H:%M:%S}] {line}\n")
-    except OSError:
-        pass
-    return 0 if all("ok" in r for r in results) else 1
+        result = run_selftest(
+            with_ollama=args.selftest_ollama,
+            screenshot_dir=args.selftest_screenshots,
+        )
+    except Exception:
+        result = {"ok": False, "checks": [], "failures": [traceback.format_exc()]}
+    text = json.dumps(result, ensure_ascii=False, indent=2)
+    print(text, flush=True)
+    # LaunchServices does not expose stdout; keep the same report on disk.
+    args.selftest_output.parent.mkdir(parents=True, exist_ok=True)
+    args.selftest_output.write_text(text, encoding="utf-8")
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":
+    # Required before starting Qt when a frozen dependency spawns a process.
+    from multiprocessing import freeze_support
+
+    freeze_support()
     if "--selftest" in sys.argv:
         sys.exit(xhangge_selftest())
     main()

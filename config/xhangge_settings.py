@@ -14,6 +14,7 @@ xhangge_settings —— 全局配置中心
 
 import json
 import os
+import sys
 from pathlib import Path
 
 # ============================================================
@@ -48,7 +49,15 @@ XHANGGE_PULLABLE_MODELS = [
     ("gemma2:2b", "Gemma 2 · 2B（谷歌出品，约 1.6GB）"),
 ]
 
-# 本地模型 gguf 文件目录（放在项目文件夹下，手动下载的模型都存这里）
+# 资源目录：开发态在仓库中，PyInstaller macOS bundle 在 Contents/Resources/assets。
+def xhangge_assets_dir():
+    """Return the read-only application asset directory for source or frozen mode."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent.parent / "Resources" / "assets"
+    return Path(__file__).resolve().parent.parent / "assets"
+
+
+# 本地模型 gguf 文件目录（开发态在项目中；冻结 app 写入用户数据目录）
 XHANGGE_LOCAL_MODEL_DIR = Path(__file__).resolve().parent.parent / "local_model"
 
 # 各模型的 gguf 下载地址（HuggingFace，Q4_K_M 量化）。文件名/地址如有变动改这里即可。
@@ -112,6 +121,78 @@ XHANGGE_RERANK_MODE = "llm"
 XHANGGE_RERANK_MODEL = "BAAI/bge-reranker-base"
 
 # ============================================================
+# 真实 RAG 检索（混合召回 + 在线 rerank）
+# ============================================================
+# 混合检索召回的候选总数（dense + sparse 经 RRF 融合后保留的上限）
+XHANGGE_RECALL_TOP_K = 30
+# 经 rerank 精排后最终拼进提示词的片段数
+XHANGGE_RERANK_FINAL_K = 10
+# 在线 rerank API（bge-reranker 类，OpenAI 风格 /rerank 接口，如硅基流动/Jina/DashScope）
+# base_url 填到 /rerank 之前的根（例如 https://api.siliconflow.cn/v1），留空=不用在线 rerank。
+XHANGGE_RERANK_DEFAULTS = {
+    "enabled": True,
+    "base_url": "",
+    "api_key": "",
+    "model": "BAAI/bge-reranker-v2-m3",
+}
+
+# ============================================================
+# Agent 上下文管理：五种状态栏 + 五层压缩（每项可独立开关）
+# ============================================================
+# 这些默认值也是设置窗口「🧩 高级喵」页的初始状态；用户改动后存进 settings.json。
+XHANGGE_AGENT_STATUS_DEFAULTS = {
+    "timestamp": True,       # 给用户消息/工具结果加 [时间] 前缀（不进系统提示词，保护 KV Cache）
+    "tool_counter": True,    # 工具调用计数："Tool call #3 for 'read_file'"
+    "todo": True,            # TODO 列表管理（write_todos 外部记忆）
+    "detailed_error": True,  # 四层详细错误（类型/参数/栈/修复建议）
+    "system_state": True,    # 系统状态感知（时间/工作目录/OS/Shell/Python）
+}
+XHANGGE_AGENT_COMPACTION_DEFAULTS = {
+    "tool_result_budget": True,   # 大体积工具结果转存磁盘，模型只看摘要预览
+    "noise_deletion": True,       # 低价值旧工具结果直接清除（不摘要）
+    "api_layer": False,           # API 层服务端上下文编辑（本项目模型栈不支持，预留默认关）
+    "archival_summary": True,     # 归档式结构化摘要（保留逻辑脉络）
+    "full_compression": True,     # 全量压缩（最后手段，带连续失败熔断）
+}
+# 工具单条结果超过多少字就触发"预算控制"（转存磁盘 + 摘要预览）
+XHANGGE_TOOL_RESULT_BUDGET = 4000
+# 全量压缩连续失败多少次后熔断，停止再试
+XHANGGE_COMPACTION_CIRCUIT_BREAKER = 3
+
+# ============================================================
+# 上下文窗口（上下文用量显示的分母）
+# ============================================================
+XHANGGE_NUM_CTX = 32768                 # 本地 Ollama 显式设置的上下文长度
+XHANGGE_ONLINE_CONTEXT_WINDOW = 65536   # 在线 API 默认按 64k 估算（可在高级页改）
+XHANGGE_CONTEXT_TRIGGER_RATIO = 0.75    # 达到 75% 自动触发压缩 + 长期记忆化
+
+# ============================================================
+# 记忆系统（短期 / 长期 / 知识图谱 / 实体 / 整理）；数据文件路径见下方"数据目录"一节
+# ============================================================
+XHANGGE_MEMORY_SAVE_EVERY_TURNS = 6       # 每隔多少轮自动保存一次长期记忆
+XHANGGE_MEMORY_RECENT_TURNS = 6           # 记忆开启时原文保留最近几轮
+XHANGGE_MEMORY_TOP_K = 6                  # 每次注入的长期记忆条数上限
+XHANGGE_ENTITY_CONFIRM_COUNT = 2          # 实体属性出现几次才算"已确认"
+XHANGGE_KEYCHAIN_SERVICE = "com.xhangge.snowcat.entity-memory"  # 实体加密密钥的钥匙串条目
+XHANGGE_MEMORY_DEFAULTS = {
+    "enabled": True,              # 总开关：关闭后完全不写、不读任何记忆
+    "deep_consolidation": "daily",  # 深度整理周期：daily / weekly
+    "redact_online": True,        # 用在线模型时对实体信息脱敏
+}
+
+# ============================================================
+# Agent 运行时（档位 / 路由 / 规划 / 反思 / 多 agent）
+# ============================================================
+XHANGGE_AGENT_TIERS = ("low", "high", "max")
+XHANGGE_COLLAB_MODES = ("auto", "linear", "parallel", "dynamic")
+XHANGGE_PLAN_MAX_STEPS = 8          # 一份计划最多几步
+XHANGGE_REPLAN_LIMIT = 3            # 动态重规划次数上限
+XHANGGE_PARALLEL_LIMIT = 3          # DAG 并发步数上限
+XHANGGE_REFLECTION_RETRIES = 2      # max 档评估不通过的重试次数
+XHANGGE_STEP_RETRY_LIMIT = 3        # 单步重试上限（逐级升级策略）
+
+
+# ============================================================
 # Agent 相关配置
 # ============================================================
 # 沙箱里跑代码的超时秒数（跑太久就掐掉，防止死循环卡住）
@@ -135,6 +216,16 @@ XHANGGE_AGENT_MAX_STEPS = 25
 XHANGGE_SKILL_CONTEXT_MESSAGES = 30
 
 # ============================================================
+# 「/」调用 skill 相关配置
+# ============================================================
+# 挂载的 skill 正文最多带多少字给模型（超出部分截掉，Agent 模式会提示它自己读原文）
+XHANGGE_SKILL_BODY_LIMIT = 30000
+# 输入框只打「/」时，提示框显示最常用的几个
+XHANGGE_SKILL_POPUP_TOP = 3
+# 打了前缀之后，提示框最多显示几条匹配
+XHANGGE_SKILL_POPUP_MAX = 8
+
+# ============================================================
 # 默认用户名
 # ============================================================
 # 用户没有设置名字时，雪花喵就叫他"杂狗"（爱称喵）
@@ -146,6 +237,9 @@ DEFAULT_USERNAME = "杂狗"
 # 所有用户数据都放在用户主目录下的 ~/.xh_snowcat/ 文件夹里
 # 用 pathlib 的 Path.home() 可以自动兼容 macOS 和 Windows 的路径写法
 XHANGGE_DATA_DIR = Path.home() / ".xh_snowcat"
+# A signed application bundle must remain immutable after installation.
+if sys.platform == "darwin" and getattr(sys, "frozen", False):
+    XHANGGE_LOCAL_MODEL_DIR = XHANGGE_DATA_DIR / "local_model"
 # SQLite 数据库文件（保存会话、聊天记录、知识库元信息、模型配置）
 DB_PATH = XHANGGE_DATA_DIR / "xhangge_chat.db"
 # 设置文件（保存用户名/主题/学习模式等偏好，JSON 格式）
@@ -159,12 +253,18 @@ XHANGGE_CHROMA_DIR = XHANGGE_DATA_DIR / "xhangge_chroma"
 XHANGGE_KB_FILES_DIR = XHANGGE_DATA_DIR / "xhangge_kb_files"
 # 用户上传的头像（存成圆形裁剪好的 PNG，聊天气泡直接拿来用）
 XHANGGE_USER_AVATAR = XHANGGE_DATA_DIR / "xhangge_user_avatar.png"
+# 记忆系统 / Agent 运行时的数据文件（彼此独立，互不干扰）
+XHANGGE_MEMORY_DB = XHANGGE_DATA_DIR / "memory.db"              # 短期记忆、图谱、归档、整理状态
+XHANGGE_MEMORY_CHROMA_DIR = XHANGGE_DATA_DIR / "memory_chroma"  # 长期记忆向量库（与知识库分开）
+XHANGGE_ENTITY_DB = XHANGGE_DATA_DIR / "entity_memory.db"       # 跨会话实体记忆（加密）
+XHANGGE_TRACE_DB = XHANGGE_DATA_DIR / "agent_trace.db"          # Agent 执行轨迹 / 思维链
+XHANGGE_SAFETY_DB = XHANGGE_DATA_DIR / "agent_safety.db"        # 租约、检查点、幂等日志
 
 # ============================================================
 # 猫娘立绘素材（雪花喵的拟人形象）
 # ============================================================
 # 素材放在项目的 assets/xhangge_catgirl/ 目录下
-XHANGGE_CATGIRL_DIR = Path(__file__).resolve().parent.parent / "assets" / "xhangge_catgirl"
+XHANGGE_CATGIRL_DIR = xhangge_assets_dir() / "xhangge_catgirl"
 # 各用途对应的文件名
 XHANGGE_CATGIRL_STAND = "stand.png"    # 站立：欢迎语、弹窗顶部、空状态
 XHANGGE_CATGIRL_AVATAR = "avatar.png"  # 圆形头像：聊天气泡
@@ -208,6 +308,23 @@ def load_xhangge_settings():
         "tavily_api_key": "",
         # 沙箱执行超时秒数（用户可在设置里调）
         "sandbox_timeout": XHANGGE_SANDBOX_TIMEOUT,
+        # ---- 真实 RAG 在线 rerank 配置（「🧩 高级喵」页可改）----
+        "rerank_enabled": XHANGGE_RERANK_DEFAULTS["enabled"],
+        "rerank_base_url": XHANGGE_RERANK_DEFAULTS["base_url"],
+        "rerank_api_key": XHANGGE_RERANK_DEFAULTS["api_key"],
+        "rerank_model": XHANGGE_RERANK_DEFAULTS["model"],
+        # ---- Agent 上下文管理开关（五状态栏 + 五层压缩，各自独立）----
+        "agent_status": dict(XHANGGE_AGENT_STATUS_DEFAULTS),
+        "agent_compaction": dict(XHANGGE_AGENT_COMPACTION_DEFAULTS),
+        # ---- 记忆系统 ----
+        "memory": dict(XHANGGE_MEMORY_DEFAULTS),
+        # ---- Agent 运行时：档位上限 + 协作模式（auto 由路由决定）----
+        "agent_tier": "low",
+        "agent_collab_mode": "auto",
+        "online_context_window": XHANGGE_ONLINE_CONTEXT_WINDOW,
+        # ---- 外部 skill 目录（「🧩 Skill 喵」页可改）----
+        # 列表顺序就是同名时的优先级：靠前的生效。默认空：只用项目内置的 skill。
+        "skill_dirs": [],
     }
     try:
         if SETTINGS_PATH.exists():
@@ -216,6 +333,16 @@ def load_xhangge_settings():
                 saved = json.load(f)
             # 用文件里的值覆盖默认值（dict.update 会合并两个字典）
             default_settings.update(saved)
+            # 嵌套字典单独合并：旧设置缺字段时补上新开关的默认值
+            for key, defaults in (
+                ("agent_status", XHANGGE_AGENT_STATUS_DEFAULTS),
+                ("agent_compaction", XHANGGE_AGENT_COMPACTION_DEFAULTS),
+                ("memory", XHANGGE_MEMORY_DEFAULTS),
+            ):
+                merged = dict(defaults)
+                if isinstance(saved.get(key), dict):
+                    merged.update(saved[key])
+                default_settings[key] = merged
     except (json.JSONDecodeError, OSError):
         # 文件损坏或读不出来时，静默使用默认值，不让程序崩溃
         pass
